@@ -59,6 +59,14 @@
     <!-- https://developer.oculus.com/documentation/native/android/mobile-passthrough/ -->
     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
 
+    <!-- Boundaryless passthrough: suppress the Guardian boundary while a passthrough layer is active.
+         OS-enforced on Horizon OS; boundary returns automatically outside passthrough.
+         https://developers.meta.com/horizon/documentation/unity/unity-boundaryless/
+         Meta's canonical form uses android:required="true" (whole app is boundaryless); we use
+         required="false" to match this manifest's other com.oculus.feature.* entries and avoid
+         blocking install on runtimes that do not recognize the feature. -->
+    <uses-feature android:name="com.oculus.feature.BOUNDARYLESS_APP" android:required="false" />
+
     <!-- See https://hub.vive.com/storage/docs/en-us/ConfigureAppCapabilities.html -->
     <uses-feature android:name="wave.feature.handtracking" android:required="false" />
     <uses-feature android:name="wave.feature.eyetracking" android:required="false" />
