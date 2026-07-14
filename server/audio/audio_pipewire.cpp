@@ -60,6 +60,15 @@ struct pipewire_device : public audio_device
 	utils::ring_buffer<audio_data, 100> mic_samples;
 	std::atomic<size_t> mic_buffer_size_bytes;
 	audio_data mic_current;
+	// Jitter buffer state: the mic is fed by ~5ms packets arriving over a
+	// (TCP) network link whose arrival timing jitters, while the PipeWire
+	// source node is drained at a fixed ~5ms quantum. Without a target fill
+	// level the buffer parks at empty and underruns on every timing hiccup,
+	// producing choppy/robotic audio (see WiVRn issues #229, #1012). We hold
+	// a low-water mark: after an underrun we (re)accumulate mic_prebuffer_bytes
+	// of audio before resuming playback, and while starved we emit silence
+	// instead of short/empty chunks so the graph clock stays stable.
+	bool mic_prebuffering = true;
 	std::unique_ptr<pw_stream, deleter> microphone;
 	std::atomic<std::underlying_type_t<pw_stream_state>> mic_state{PW_STREAM_STATE_UNCONNECTED};
 	pw_stream_events mic_events{
@@ -304,6 +313,29 @@ void pipewire_device::mic_process(void * self_v)
 	data.chunk->size = 0;
 	data.chunk->stride = frame_size;
 
+	// Low-water mark: minimum audio (in bytes) we want buffered before we
+	// start/resume draining. 40 ms absorbs the network arrival jitter of the
+	// ~5 ms mic packets. This sits below the 80 ms discard high-water mark
+	// below, so in steady state the buffer rides between 40 and 80 ms.
+	const size_t mic_prebuffer_bytes = frame_size * self->desc.microphone->sample_rate * 0.04;
+
+	// While (re)filling the jitter buffer, output silence rather than a short
+	// chunk: this keeps the source node producing a full quantum every cycle
+	// (stable clock) and turns an underrun into an inaudible silence gap
+	// instead of a truncated/garbage buffer.
+	if (self->mic_prebuffering)
+	{
+		if (self->mic_buffer_size_bytes >= mic_prebuffer_bytes)
+			self->mic_prebuffering = false;
+		else
+		{
+			memset(data_ptr, 0, num_frames * frame_size);
+			data.chunk->size = num_frames * frame_size;
+			pw_stream_queue_buffer(self->microphone.get(), buffer);
+			return;
+		}
+	}
+
 	while (num_frames != 0)
 	{
 		// remaining bytes in existing buffer
@@ -324,7 +356,15 @@ void pipewire_device::mic_process(void * self_v)
 		{
 			auto tmp = self->mic_samples.read();
 			if (not tmp)
+			{
+				// Underrun: pad the rest of the quantum with silence and
+				// re-enter prebuffering so we rebuild the cushion before
+				// resuming, instead of emitting a short chunk.
+				memset(data_ptr, 0, num_frames * frame_size);
+				data.chunk->size += num_frames * frame_size;
+				self->mic_prebuffering = true;
 				break;
+			}
 			self->mic_current = std::move(*tmp);
 		}
 	}
