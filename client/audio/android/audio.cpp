@@ -26,6 +26,8 @@
 
 #include "spdlog/spdlog.h"
 #include <aaudio/AAudio.h>
+#include <cstring>
+#include <memory>
 
 void wivrn::android::audio::exit()
 {
@@ -39,6 +41,17 @@ void wivrn::android::audio::exit()
 	{
 		microphone_stop_ack.wait(false);
 		AAudioStream_requestStop(microphone);
+	}
+	// Stop AND join the mic sender thread here, while `session`/`instance` are
+	// still alive: the jthread member is destroyed after them, so we must not
+	// leave it running past exit(). It may be blocked in mic_notify.wait(), so
+	// request_stop alone is not enough - bump the notify to wake it.
+	if (mic_sender.joinable())
+	{
+		mic_stop.store(true, std::memory_order_release);
+		mic_notify.fetch_add(1, std::memory_order_release);
+		mic_notify.notify_one();
+		mic_sender.join();
 	}
 }
 
@@ -119,7 +132,10 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 	auto self = (wivrn::android::audio *)userdata;
 	uint8_t * audio_data = (uint8_t *)audio_data_v;
 
-	if (self->exiting)
+	// Stop capturing if we are shutting down, or if the sender thread saw the
+	// session die (broken pipe): keeping AAudio running would just pile up sends
+	// that can never succeed.
+	if (self->exiting or self->mic_send_failed)
 	{
 		self->microphone_stop_ack = true;
 		self->microphone_stop_ack.notify_all();
@@ -128,26 +144,67 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 	}
 
 	size_t frame_size = AAudioStream_getChannelCount(stream) * sizeof(uint16_t);
+	size_t nbytes = frame_size * num_frames;
 
-	// Copy data because we encrypt in-place, we don't want to write on the input data
-	thread_local std::vector<uint8_t> data_copy;
-	data_copy.assign(audio_data, audio_data + frame_size * num_frames);
-	try
+	// Real-time constraint: do NOT call into the network here. Copy the samples
+	// into an owning buffer and hand them to the sender thread via the SPSC ring.
+	// The copy is also required because the send path encrypts in place.
+	std::shared_ptr<uint8_t[]> owned(new uint8_t[nbytes]);
+	memcpy(owned.get(), audio_data, nbytes);
+
+	wivrn::audio_data sample{
+	        .timestamp = self->instance.now(),
+	        .payload = std::span<uint8_t>(owned.get(), nbytes),
+	        .data = {owned},
+	};
+
+	if (self->mic_buffer.write(std::move(sample)))
 	{
-		self->session.send_control(wivrn::audio_data{
-		        .timestamp = self->instance.now(),
-		        .payload = std::span(data_copy),
-		});
+		// wake the sender thread
+		self->mic_notify.fetch_add(1, std::memory_order_release);
+		self->mic_notify.notify_one();
 	}
-	catch (...)
+	else
 	{
-		self->microphone_stop_ack = true;
-		self->microphone_stop_ack.notify_all();
-		self->mic_running = false;
-		return AAUDIO_CALLBACK_RESULT_STOP;
+		// Ring full: the sender is blocked (uplink congested). Drop this packet
+		// rather than block the capture callback. AAudio keeps running, so we
+		// lose a little audio but avoid capture-side holes, and recover as soon
+		// as the uplink frees up.
+		self->mic_dropped.fetch_add(num_frames, std::memory_order_relaxed);
 	}
 
 	return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void wivrn::android::audio::mic_sender_loop()
+{
+	uint32_t last = 0;
+	while (not mic_stop.load(std::memory_order_acquire))
+	{
+		// Block until the callback signals new data (or we are asked to stop).
+		mic_notify.wait(last, std::memory_order_acquire);
+		last = mic_notify.load(std::memory_order_acquire);
+
+		while (auto sample = mic_buffer.read())
+		{
+			if (mic_stop.load(std::memory_order_acquire))
+				return;
+			try
+			{
+				// This is where the (potentially blocking) network send happens,
+				// off the audio callback thread.
+				session.send_control(std::move(*sample));
+			}
+			catch (...)
+			{
+				// Session gone (e.g. broken pipe). Tell the capture callback to
+				// stop the AAudio stream and give up sending.
+				mic_send_failed = true;
+				mic_running = false;
+				return;
+			}
+		}
+	}
 }
 
 void wivrn::android::audio::build_microphone(AAudioStreamBuilder * builder, int32_t sample_rate, int32_t num_channels)
@@ -261,7 +318,12 @@ wivrn::android::audio::audio(const wivrn::to_headset::audio_stream_description &
 		throw std::runtime_error(std::string("Cannot create stream builder: ") + AAudio_convertResultToText(result));
 
 	if (desc.microphone)
+	{
 		build_microphone(builder, desc.microphone->sample_rate, desc.microphone->num_channels);
+		// Dedicated thread that drains the mic ring and does the network sends,
+		// so the AAudio capture callback never blocks on I/O.
+		mic_sender = std::thread([this] { mic_sender_loop(); });
+	}
 
 	if (desc.speaker)
 		build_speaker(builder, desc.speaker->sample_rate, desc.speaker->num_channels);
