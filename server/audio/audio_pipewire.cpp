@@ -60,19 +60,11 @@ struct pipewire_device : public audio_device
 	utils::ring_buffer<audio_data, 100> mic_samples;
 	std::atomic<size_t> mic_buffer_size_bytes;
 	audio_data mic_current;
-	// Jitter buffer state: the mic is fed by ~5ms packets arriving over a
-	// (TCP) network link whose arrival timing jitters, while the PipeWire
-	// source node is drained at a fixed ~5ms quantum. Without a target fill
-	// level the buffer parks at empty and underruns on every timing hiccup,
-	// producing choppy/robotic audio (see WiVRn issues #229, #1012). We hold
-	// a low-water mark: after an underrun we (re)accumulate mic_prebuffer_bytes
-	// of audio before resuming playback, and while starved we emit silence
-	// instead of short/empty chunks so the graph clock stays stable.
-	bool mic_prebuffering = true;
 
 	// --- temporary mic-path instrumentation (1 Hz logs, remove after diagnosis) ---
 	// producer side (network thread)
 	uint64_t in_pkts = 0, in_bytes = 0, in_gaps = 0;
+	uint64_t in_zero_samples = 0, in_total_samples = 0; // silence present in RECEIVED audio (client-origin)
 	int64_t in_gap_sum_ns = 0;
 	XrTime in_first_ts = 0, in_last_ts = 0;
 	size_t in_last_bytes = 0, in_pkt_min = SIZE_MAX, in_pkt_max = 0;
@@ -340,30 +332,15 @@ void pipewire_device::mic_process(void * self_v)
 		self->out_ring_max = std::max(self->out_ring_max, occ);
 	}
 
-	// Low-water mark: minimum audio (in bytes) we want buffered before we
-	// start/resume draining. 40 ms absorbs the network arrival jitter of the
-	// ~5 ms mic packets. This sits below the 80 ms discard high-water mark
-	// below, so in steady state the buffer rides between 40 and 80 ms.
-	const size_t mic_prebuffer_bytes = frame_size * self->desc.microphone->sample_rate * 0.04;
-
-	// While (re)filling the jitter buffer, output silence rather than a short
-	// chunk: this keeps the source node producing a full quantum every cycle
-	// (stable clock) and turns an underrun into an inaudible silence gap
-	// instead of a truncated/garbage buffer.
-	if (self->mic_prebuffering)
-	{
-		if (self->mic_buffer_size_bytes >= mic_prebuffer_bytes)
-			self->mic_prebuffering = false;
-		else
-		{
-			memset(data_ptr, 0, num_frames * frame_size);
-			data.chunk->size = num_frames * frame_size;
-			self->out_gate_bytes += num_frames * frame_size;
-			pw_stream_queue_buffer(self->microphone.get(), buffer);
-			self->mic_instrumentation_log();
-			return;
-		}
-	}
+	// NOTE: an earlier version held a 40 ms low-water "prebuffer" here and, on
+	// every underrun, re-entered prebuffering - emitting pure silence until the
+	// buffer refilled to 40 ms. Once the client byte rate was corrected (mono
+	// downmix) the source stopped being kept pinned at the 80 ms high-water and
+	// this prebuffer fired constantly, manufacturing ~20 ms silence blocks (it
+	// WITHHELD arriving audio while padding). That over-padding is removed. We
+	// now only zero-fill the *deficit* of a single quantum on underrun (keeps a
+	// stable full-quantum clock, no short/garbage chunks) and keep draining the
+	// moment more audio is available - no withholding, no refill-silence.
 
 	while (num_frames != 0)
 	{
@@ -387,14 +364,13 @@ void pipewire_device::mic_process(void * self_v)
 			auto tmp = self->mic_samples.read();
 			if (not tmp)
 			{
-				// Underrun: pad the rest of the quantum with silence and
-				// re-enter prebuffering so we rebuild the cushion before
-				// resuming, instead of emitting a short chunk.
+				// Underrun: pad only the deficit of THIS quantum with silence
+				// (stable full-quantum clock, no short chunk). Do NOT re-enter a
+				// prebuffer - just resume draining as soon as audio arrives.
 				memset(data_ptr, 0, num_frames * frame_size);
 				data.chunk->size += num_frames * frame_size;
 				self->out_pad_bytes += num_frames * frame_size;
 				self->out_underruns++;
-				self->mic_prebuffering = true;
 				break;
 			}
 			self->mic_current = std::move(*tmp);
@@ -546,6 +522,20 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 		in_pkt_min = std::min(in_pkt_min, size);
 		in_pkt_max = std::max(in_pkt_max, size);
 
+		// DECISIVE metric: how much of the RECEIVED audio is already exact zero?
+		// High here  => the silence originates client-side (AAudio delivering
+		//               silence, or a client capture/downmix bug) - NOT the server.
+		// Low here but high pad on the out side => the server buffer manufactures
+		//               the silence (jitter/prebuffer over-padding).
+		{
+			const int16_t * s = reinterpret_cast<const int16_t *>(sample.payload.data());
+			size_t nsamp = sample.payload.size_bytes() / sizeof(int16_t);
+			for (size_t i = 0; i < nsamp; ++i)
+				if (s[i] == 0)
+					in_zero_samples++;
+			in_total_samples += nsamp;
+		}
+
 		int64_t now = os_monotonic_get_ns();
 		if (in_log_t == 0)
 			in_log_t = now;
@@ -554,7 +544,7 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 			double dt = (now - in_log_t) * 1e-9;
 			double ts_span_ms = (in_last_ts - in_first_ts) * 1e-6;
 			// WARN level on purpose (default global u_log level is WARN; INFO is filtered)
-			U_LOG_W("[mic-diag] in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms",
+			U_LOG_W("[mic-diag] in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms recv-zero=%.0f%%",
 			        dt,
 			        (size_t)in_pkts,
 			        (size_t)(in_bytes / dt),
@@ -562,8 +552,10 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 			        in_pkt_max,
 			        ts_span_ms,
 			        (size_t)in_gaps,
-			        in_gap_sum_ns * 1e-6);
+			        in_gap_sum_ns * 1e-6,
+			        in_total_samples ? 100.0 * in_zero_samples / in_total_samples : 0.0);
 			in_pkts = in_bytes = in_gaps = 0;
+			in_zero_samples = in_total_samples = 0;
 			in_gap_sum_ns = 0;
 			in_first_ts = 0;
 			in_pkt_min = SIZE_MAX;
