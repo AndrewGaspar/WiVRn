@@ -541,9 +541,14 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   inhibitor.reset();
 			                   wivrn_server_set_headset_connected(dbus_server, false);
 			                   wivrn_server_set_client_tab(dbus_server, "");
+			                   wivrn_server_set_battery(dbus_server, g_variant_new("(bbd)", FALSE, FALSE, 0.0));
 		                   },
 		                   [&](const wivrn::from_headset::stream_tab_changed & event) {
 			                   wivrn_server_set_client_tab(dbus_server, magic_enum::enum_name(event.tab).data());
+		                   },
+		                   [&](const wivrn::from_headset::battery & b) {
+			                   wivrn_server_set_battery(dbus_server,
+			                                            g_variant_new("(bbd)", b.present, b.charging, (double)b.charge));
 		                   },
 		                   [&](const from_monado::server_error & e) {
 			                   wivrn_server_emit_server_error(dbus_server, e.where.c_str(), e.message.c_str());
@@ -874,6 +879,7 @@ void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer
 	g_signal_connect(dbus_server, "handle-set-client-tab", G_CALLBACK(on_handle_set_client_tab), NULL);
 
 	wivrn_server_set_steam_command(dbus_server, steam_command().c_str());
+	wivrn_server_set_battery(dbus_server, g_variant_new("(bbd)", FALSE, FALSE, 0.0));
 
 	on_headset_info_packet({});
 

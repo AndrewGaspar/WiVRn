@@ -47,6 +47,12 @@
 		<property name="JsonConfiguration"     type="s" access="readwrite"/>
 		<property name="Bitrate"               type="u" access="read"/>
 
+		<!-- Headset battery: present, charging, charge in [0, 1]. Reads (false, false, 0)
+		     when no headset is connected or the headset reports no battery. -->
+		<property name="Battery"               type="(bbd)" access="read">
+			<annotation name="org.qtproject.QtDBus.QtTypeName" value="battery_status"/>
+		</property>
+
 		<!-- Data from the headset info packet -->
 		<property name="AvailableRefreshRates" type="ad" access="read">
 			<annotation name="org.qtproject.QtDBus.QtTypeName" value="QList&lt;double&gt;"/>

@@ -221,6 +221,10 @@ private:
 	void update_client_states(bool visible, bool focused);
 	void poll_session_loss();
 
+	// Last battery state forwarded to the main process for the D-Bus "Battery" property,
+	// used to rate-limit notifications (present=false so the first real packet is sent).
+	from_headset::battery last_reported_battery{};
+
 	// checks if a headset is usable with this session
 	std::pair<bool, std::optional<std::string>> validate_headset_info(const from_headset::headset_info_packet & info);
 
