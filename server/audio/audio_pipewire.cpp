@@ -424,7 +424,10 @@ void pipewire_device::mic_instrumentation_log()
 	if (now - out_log_t < 1'000'000'000)
 		return;
 	double dt = (now - out_log_t) * 1e-9;
-	U_LOG_I("mic out: %.2fs cycles=%zu req=[%zu..%zu]fr maxsize=%zu real=%zuB/s pad=%zuB/s gate=%zuB/s disc=%zuB/s underruns=%zu ring=[%zu..%zu]B",
+	// NOTE: logged at WARN level on purpose: the WiVRn/Monado global u_log level
+	// defaults to U_LOGGING_WARN (XRT_LOG unset), so U_LOG_I would be filtered
+	// out of the journal. This is temporary diagnostics; remove with the counters.
+	U_LOG_W("[mic-diag] out: %.2fs cycles=%zu req=[%zu..%zu]fr maxsize=%zu real=%zuB/s pad=%zuB/s gate=%zuB/s disc=%zuB/s underruns=%zu ring=[%zu..%zu]B",
 	        dt,
 	        (size_t)out_cycles,
 	        out_req_min == SIZE_MAX ? 0 : out_req_min,
@@ -550,7 +553,8 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 		{
 			double dt = (now - in_log_t) * 1e-9;
 			double ts_span_ms = (in_last_ts - in_first_ts) * 1e-6;
-			U_LOG_I("mic in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms",
+			// WARN level on purpose (default global u_log level is WARN; INFO is filtered)
+			U_LOG_W("[mic-diag] in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms",
 			        dt,
 			        (size_t)in_pkts,
 			        (size_t)(in_bytes / dt),
