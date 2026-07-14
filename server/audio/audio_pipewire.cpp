@@ -69,6 +69,19 @@ struct pipewire_device : public audio_device
 	// of audio before resuming playback, and while starved we emit silence
 	// instead of short/empty chunks so the graph clock stays stable.
 	bool mic_prebuffering = true;
+
+	// --- temporary mic-path instrumentation (1 Hz logs, remove after diagnosis) ---
+	// producer side (network thread)
+	uint64_t in_pkts = 0, in_bytes = 0, in_gaps = 0;
+	int64_t in_gap_sum_ns = 0;
+	XrTime in_first_ts = 0, in_last_ts = 0;
+	size_t in_last_bytes = 0, in_pkt_min = SIZE_MAX, in_pkt_max = 0;
+	int64_t in_log_t = 0;
+	// consumer side (pipewire thread)
+	uint64_t out_cycles = 0, out_real_bytes = 0, out_pad_bytes = 0, out_gate_bytes = 0, out_disc_bytes = 0, out_underruns = 0;
+	size_t out_ring_min = SIZE_MAX, out_ring_max = 0, out_req_min = SIZE_MAX, out_req_max = 0, out_maxsize = 0;
+	int64_t out_log_t = 0;
+	// --- end instrumentation ---
 	std::unique_ptr<pw_stream, deleter> microphone;
 	std::atomic<std::underlying_type_t<pw_stream_state>> mic_state{PW_STREAM_STATE_UNCONNECTED};
 	pw_stream_events mic_events{
@@ -86,6 +99,7 @@ struct pipewire_device : public audio_device
 	static void speaker_process(void * self_v);
 	static void mic_process(void * self_v);
 	static void mic_state_changed(void * self_v, pw_stream_state old, pw_stream_state state, const char * error);
+	void mic_instrumentation_log();
 
 	void process_mic_data(wivrn::audio_data &&) override;
 	void pause() override;
@@ -307,11 +321,24 @@ void pipewire_device::mic_process(void * self_v)
 	if (num_frames == 0)
 	{
 		uint32_t quantum_size = (self->desc.microphone->sample_rate * 5) / 1000;
-		num_frames = std::min<size_t>(quantum_size, data.maxsize / frame_size);
+		num_frames = quantum_size;
 	}
+	// never write past the buffer, whatever `requested` says
+	num_frames = std::min<size_t>(num_frames, data.maxsize / frame_size);
 	data.chunk->offset = 0;
 	data.chunk->size = 0;
 	data.chunk->stride = frame_size;
+
+	// instrumentation (pw thread only)
+	self->out_cycles++;
+	self->out_req_min = std::min(self->out_req_min, num_frames);
+	self->out_req_max = std::max(self->out_req_max, num_frames);
+	self->out_maxsize = data.maxsize;
+	{
+		size_t occ = self->mic_buffer_size_bytes;
+		self->out_ring_min = std::min(self->out_ring_min, occ);
+		self->out_ring_max = std::max(self->out_ring_max, occ);
+	}
 
 	// Low-water mark: minimum audio (in bytes) we want buffered before we
 	// start/resume draining. 40 ms absorbs the network arrival jitter of the
@@ -331,7 +358,9 @@ void pipewire_device::mic_process(void * self_v)
 		{
 			memset(data_ptr, 0, num_frames * frame_size);
 			data.chunk->size = num_frames * frame_size;
+			self->out_gate_bytes += num_frames * frame_size;
 			pw_stream_queue_buffer(self->microphone.get(), buffer);
+			self->mic_instrumentation_log();
 			return;
 		}
 	}
@@ -351,6 +380,7 @@ void pipewire_device::mic_process(void * self_v)
 			data.chunk->size += tmp_remain;
 			num_frames -= tmp_remain / frame_size;
 			self->mic_buffer_size_bytes -= tmp_remain;
+			self->out_real_bytes += tmp_remain;
 		}
 		else
 		{
@@ -362,6 +392,8 @@ void pipewire_device::mic_process(void * self_v)
 				// resuming, instead of emitting a short chunk.
 				memset(data_ptr, 0, num_frames * frame_size);
 				data.chunk->size += num_frames * frame_size;
+				self->out_pad_bytes += num_frames * frame_size;
+				self->out_underruns++;
 				self->mic_prebuffering = true;
 				break;
 			}
@@ -378,8 +410,39 @@ void pipewire_device::mic_process(void * self_v)
 		if (not tmp)
 			break;
 		self->mic_buffer_size_bytes -= tmp->payload.size_bytes();
+		self->out_disc_bytes += tmp->payload.size_bytes();
 		U_LOG_D("Audio sync: discard %zd bytes", tmp->payload.size_bytes());
 	}
+	self->mic_instrumentation_log();
+}
+
+void pipewire_device::mic_instrumentation_log()
+{
+	int64_t now = os_monotonic_get_ns();
+	if (out_log_t == 0)
+		out_log_t = now;
+	if (now - out_log_t < 1'000'000'000)
+		return;
+	double dt = (now - out_log_t) * 1e-9;
+	U_LOG_I("mic out: %.2fs cycles=%zu req=[%zu..%zu]fr maxsize=%zu real=%zuB/s pad=%zuB/s gate=%zuB/s disc=%zuB/s underruns=%zu ring=[%zu..%zu]B",
+	        dt,
+	        (size_t)out_cycles,
+	        out_req_min == SIZE_MAX ? 0 : out_req_min,
+	        out_req_max,
+	        out_maxsize,
+	        (size_t)(out_real_bytes / dt),
+	        (size_t)(out_pad_bytes / dt),
+	        (size_t)(out_gate_bytes / dt),
+	        (size_t)(out_disc_bytes / dt),
+	        (size_t)out_underruns,
+	        out_ring_min == SIZE_MAX ? 0 : out_ring_min,
+	        out_ring_max);
+	out_cycles = out_real_bytes = out_pad_bytes = out_gate_bytes = out_disc_bytes = out_underruns = 0;
+	out_ring_min = SIZE_MAX;
+	out_ring_max = 0;
+	out_req_min = SIZE_MAX;
+	out_req_max = 0;
+	out_log_t = now;
 }
 
 void pipewire_device::mic_state_changed(void * self_v, pw_stream_state old, pw_stream_state state, const char * error)
@@ -453,6 +516,58 @@ void pipewire_device::speaker_process(void * self_v)
 void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 {
 	auto size = sample.payload.size_bytes();
+
+	// instrumentation (network thread only): is the CLIENT capture continuous?
+	// Compare each packet's timestamp advance to the audio duration of the
+	// previous packet. Contiguous capture => gap ~= 0; client-side sample loss
+	// (AAudio overrun / rate mismatch) => positive gaps.
+	if (desc.microphone)
+	{
+		const size_t frame_size = desc.microphone->num_channels * sizeof(int16_t);
+		if (in_last_ts != 0)
+		{
+			int64_t expected_ns = int64_t(in_last_bytes) * 1'000'000'000 / (int64_t(frame_size) * desc.microphone->sample_rate);
+			int64_t gap = (sample.timestamp - in_last_ts) - expected_ns;
+			if (gap > 2'000'000 or gap < -2'000'000) // |gap| > 2ms
+			{
+				in_gaps++;
+				in_gap_sum_ns += gap;
+			}
+		}
+		if (in_first_ts == 0)
+			in_first_ts = sample.timestamp;
+		in_last_ts = sample.timestamp;
+		in_last_bytes = size;
+		in_pkts++;
+		in_bytes += size;
+		in_pkt_min = std::min(in_pkt_min, size);
+		in_pkt_max = std::max(in_pkt_max, size);
+
+		int64_t now = os_monotonic_get_ns();
+		if (in_log_t == 0)
+			in_log_t = now;
+		if (now - in_log_t >= 1'000'000'000)
+		{
+			double dt = (now - in_log_t) * 1e-9;
+			double ts_span_ms = (in_last_ts - in_first_ts) * 1e-6;
+			U_LOG_I("mic in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms",
+			        dt,
+			        (size_t)in_pkts,
+			        (size_t)(in_bytes / dt),
+			        in_pkt_min == SIZE_MAX ? 0 : in_pkt_min,
+			        in_pkt_max,
+			        ts_span_ms,
+			        (size_t)in_gaps,
+			        in_gap_sum_ns * 1e-6);
+			in_pkts = in_bytes = in_gaps = 0;
+			in_gap_sum_ns = 0;
+			in_first_ts = 0;
+			in_pkt_min = SIZE_MAX;
+			in_pkt_max = 0;
+			in_log_t = now;
+		}
+	}
+
 	if (mic_samples.write(std::move(sample)))
 		mic_buffer_size_bytes += size;
 }
