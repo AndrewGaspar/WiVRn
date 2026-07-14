@@ -61,6 +61,22 @@ class audio
 	std::atomic<bool> microphone_stop_ack = false;
 	std::atomic<bool> mic_running = false;
 
+	// Microphone send path.
+	// The AAudio capture callback is a real-time thread: it must never block on
+	// a syscall. Sending directly (session.send_control -> sendmsg) stalls the
+	// callback when the Wi-Fi uplink is congested (video downlink saturating the
+	// half-duplex link), and AAudio then silently drops captured frames, which
+	// is heard as large holes / shredded mic audio on the PC.
+	// So the callback only copies the samples into this SPSC ring; a dedicated
+	// sender thread drains the ring and does the (blocking) network send.
+	utils::ring_buffer<wivrn::audio_data, 100> mic_buffer;
+	std::atomic<uint32_t> mic_notify = 0;    // bumped by callback, waited on by sender
+	std::atomic<bool> mic_send_failed = false;
+	std::atomic<bool> mic_stop = false;      // signals the sender thread to exit
+	std::atomic<uint64_t> mic_dropped = 0;   // frames dropped because the ring was full
+	std::thread mic_sender;                  // NDK libc++ has no std::jthread/stop_token
+	void mic_sender_loop();
+
 	wivrn_session & session;
 	xr::instance & instance;
 
