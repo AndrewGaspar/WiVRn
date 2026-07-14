@@ -763,6 +763,15 @@ void scenes::lobby::gui_settings()
 		imgui_ctx->vibrate_on_hover();
 	}
 
+	if (system.boundary_visibility_supported())
+	{
+		if (ImGui::Checkbox(_S("Hide boundary in passthrough"), &config.suppress_boundary))
+			config.save();
+		if (ImGui::IsItemHovered())
+			imgui_ctx->tooltip(_("Ask the headset to hide the play space boundary while passthrough is active"));
+		imgui_ctx->vibrate_on_hover();
+	}
+
 	{
 		bool enabled = config.check_feature(feature::microphone);
 		if (ImGui::Checkbox(_S("Enable microphone"), &enabled))

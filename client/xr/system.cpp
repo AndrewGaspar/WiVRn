@@ -50,6 +50,21 @@ xr::system::system(xr::instance & inst, XrFormFactor formfactor)
 	if (hand_tracking_supported_ and inst.has_extension(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME))
 		hand_mesh_fb_supported_ = true;
 
+	if (inst.has_extension(XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME))
+	{
+		XrSystemBoundaryVisibilityPropertiesMETA boundary_visibility_prop{
+		        .type = XR_TYPE_SYSTEM_BOUNDARY_VISIBILITY_PROPERTIES_META,
+		};
+
+		XrSystemProperties prop{
+		        .type = XR_TYPE_SYSTEM_PROPERTIES,
+		        .next = &boundary_visibility_prop,
+		};
+		CHECK_XR(xrGetSystemProperties(inst, id, &prop));
+
+		boundary_visibility_supported_ = boundary_visibility_prop.supportsBoundaryVisibility;
+	}
+
 	body_tracker = xr::body_tracker_supported(inst, *this);
 	face_tracker = xr::face_tracker_supported(inst, *this);
 }
@@ -281,6 +296,11 @@ bool xr::system::hand_tracking_supported() const
 bool xr::system::hand_mesh_fb_supported() const
 {
 	return hand_mesh_fb_supported_;
+}
+
+bool xr::system::boundary_visibility_supported() const
+{
+	return boundary_visibility_supported_;
 }
 
 vk::raii::PhysicalDevice xr::system::physical_device(vk::raii::Instance & vulkan) const

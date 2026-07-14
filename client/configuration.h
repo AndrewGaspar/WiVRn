@@ -66,6 +66,7 @@ public:
 	uint8_t bit_depth = 10;
 
 	bool passthrough_enabled = false;
+	bool suppress_boundary = false;
 	bool mic_unprocessed_audio = false;
 
 	bool fb_lower_body = false;

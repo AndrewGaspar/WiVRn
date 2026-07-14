@@ -1267,6 +1267,7 @@ void application::initialize()
 
 	        XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
 	        XR_META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
+	        XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME,
 	        XR_META_LOCAL_DIMMING_EXTENSION_NAME,
 	};
 
@@ -1958,7 +1959,14 @@ void application::poll_events()
 			}
 			break;
 			default:
-				spdlog::info("Received event type {}", xr::to_string(e.header.type));
+				// XR_META_boundary_visibility is vendored (not in the pinned OpenXR
+				// headers as an XrStructureType enumerator), so it cannot be a case
+				// label without tripping -Wswitch; handle it here instead.
+				if (e.header.type == XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META)
+					spdlog::info("Boundary visibility changed: {}",
+					             e.boundary_visibility_changed.boundaryVisibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META ? "suppressed" : "not suppressed");
+				else
+					spdlog::info("Received event type {}", xr::to_string(e.header.type));
 				break;
 		}
 		if (std::shared_ptr<scene> s = current_scene())
