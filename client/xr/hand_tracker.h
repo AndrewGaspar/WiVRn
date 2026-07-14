@@ -53,11 +53,15 @@ private:
 	PFN_xrGetHandMeshFB xrGetHandMeshFB{};
 	std::optional<mesh_data> cached_hand_mesh_fb;
 	bool hand_mesh_fb_fetched = false;
+	bool hand_aim_fb_supported = false;
 
 public:
 	hand_tracker(instance & inst, session & session, const XrHandTrackerCreateInfoEXT & info);
 
-	std::optional<std::array<joint, XR_HAND_JOINT_COUNT_EXT>> locate(XrSpace space, XrTime time);
+	// If aim != nullptr and XR_FB_hand_tracking_aim is supported, the FB aim state
+	// (including XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB, the left/non-dominant-hand
+	// application-menu gesture) is chained onto the locate call and written to *aim.
+	std::optional<std::array<joint, XR_HAND_JOINT_COUNT_EXT>> locate(XrSpace space, XrTime time, XrHandTrackingAimStateFB * aim = nullptr);
 	const mesh_data * mesh();
 
 	static bool check_flags(const std::array<joint, XR_HAND_JOINT_COUNT_EXT> & joints, XrSpaceLocationFlags position, XrSpaceVelocityFlags velocity);

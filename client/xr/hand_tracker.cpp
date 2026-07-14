@@ -34,10 +34,11 @@ xr::hand_tracker::hand_tracker(instance & inst, session & session, const XrHandT
 	xrLocateHandJointsEXT = inst.get_proc<PFN_xrLocateHandJointsEXT>("xrLocateHandJointsEXT");
 	if (inst.has_extension(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME))
 		xrGetHandMeshFB = inst.get_proc<PFN_xrGetHandMeshFB>("xrGetHandMeshFB");
+	hand_aim_fb_supported = inst.has_extension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
 	CHECK_XR(xrCreateHandTrackerEXT(session, &info, &id));
 }
 
-std::optional<std::array<xr::hand_tracker::joint, XR_HAND_JOINT_COUNT_EXT>> xr::hand_tracker::locate(XrSpace space, XrTime time)
+std::optional<std::array<xr::hand_tracker::joint, XR_HAND_JOINT_COUNT_EXT>> xr::hand_tracker::locate(XrSpace space, XrTime time, XrHandTrackingAimStateFB * aim)
 {
 	if (!id || !xrLocateHandJointsEXT)
 		return std::nullopt;
@@ -73,6 +74,14 @@ std::optional<std::array<xr::hand_tracker::joint, XR_HAND_JOINT_COUNT_EXT>> xr::
 	        .jointCount = joints_pos.size(),
 	        .jointLocations = joints_pos.data(),
 	};
+
+	if (aim and hand_aim_fb_supported)
+	{
+		aim->type = XR_TYPE_HAND_TRACKING_AIM_STATE_FB;
+		aim->next = locations.next;
+		aim->status = 0;
+		locations.next = aim;
+	}
 
 	CHECK_XR(xrLocateHandJointsEXT(id, &info, &locations));
 

@@ -155,6 +155,10 @@ private:
 
 	XrAction plots_toggle_1 = XR_NULL_HANDLE;
 	XrAction plots_toggle_2 = XR_NULL_HANDLE;
+
+	// Edge detection for the hands-only application-menu gesture
+	// (XR_FB_hand_tracking_aim MENU_PRESSED, i.e. the left "hamburger" pinch).
+	bool menu_gesture_was_pressed = false;
 	XrAction recenter_left = XR_NULL_HANDLE;
 	XrAction recenter_right = XR_NULL_HANDLE;
 	XrAction gui_distance_left = XR_NULL_HANDLE;

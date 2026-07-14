@@ -446,6 +446,15 @@ void scenes::stream::on_focused()
 		             rot.z);
 	}
 
+	// Create hand trackers so the in-stream GUI can be pointed at / poked with
+	// hands (no controllers). Without wiring these into the imgui controllers,
+	// the menu has no hand pointer and cannot be navigated in hands-only mode.
+	if (system.hand_tracking_supported())
+	{
+		left_hand = session.create_hand_tracker(XR_HAND_LEFT_EXT);
+		right_hand = session.create_hand_tracker(XR_HAND_RIGHT_EXT);
+	}
+
 	std::array imgui_inputs{
 	        imgui_context::controller{
 	                .aim = get_action_space("left_aim"),
@@ -454,6 +463,7 @@ void scenes::stream::on_focused()
 	                .squeeze = get_action("left_squeeze").first,
 	                .scroll = get_action("left_scroll").first,
 	                .haptic_output = get_action("left_haptic").first,
+	                .hand = left_hand ? &*left_hand : nullptr,
 	        },
 	        imgui_context::controller{
 	                .aim = get_action_space("right_aim"),
@@ -462,6 +472,7 @@ void scenes::stream::on_focused()
 	                .squeeze = get_action("right_squeeze").first,
 	                .scroll = get_action("right_scroll").first,
 	                .haptic_output = get_action("right_haptic").first,
+	                .hand = right_hand ? &*right_hand : nullptr,
 	        },
 	};
 
@@ -1115,6 +1126,18 @@ void scenes::stream::render(const XrFrameState & frame_state)
 
 	read_actions();
 
+	// Toggle the in-stream GUI open/closed.
+	auto toggle_gui = [this]() {
+		// Arbitraty transitions can happen from network commands
+		// Ensure we can't have a set of 2 non interactable states
+		if (is_gui_interactable())
+			next_gui_status = stream_tab::hidden;
+		else if (is_interactable(stored_gui_status))
+			next_gui_status = stored_gui_status;
+		else
+			next_gui_status = stream_tab::applications;
+	};
+
 	if (plots_toggle_1 and plots_toggle_2)
 	{
 		XrActionStateGetInfo get_info{
@@ -1129,16 +1152,30 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		CHECK_XR(xrGetActionStateBoolean(session, &get_info, &state_2));
 
 		if (state_1.currentState and state_2.currentState and (state_1.changedSinceLastSync or state_2.changedSinceLastSync))
+			toggle_gui();
+	}
+
+	// Hands-only: open/close the menu with the native left "hamburger" application-menu
+	// gesture (look at the non-dominant palm, pinch index+thumb). Meta's runtime reports
+	// this via XR_FB_hand_tracking_aim's MENU_PRESSED bit (set on the non-dominant hand),
+	// which is the OpenXR-standard way an immersive app receives the app-menu button in
+	// hand-tracking mode. Edge-triggered so one gesture = one toggle.
+	{
+		bool menu_pressed = false;
+		XrSpace world = application::space(xr::spaces::world);
+		for (auto * hand: {left_hand ? &*left_hand : nullptr, right_hand ? &*right_hand : nullptr})
 		{
-			// Arbitraty transitions can happen from network commands
-			// Ensure we can't have a set of 2 non interactable states
-			if (is_gui_interactable())
-				next_gui_status = stream_tab::hidden;
-			else if (is_interactable(stored_gui_status))
-				next_gui_status = stored_gui_status;
-			else
-				next_gui_status = stream_tab::applications;
+			if (not hand)
+				continue;
+			XrHandTrackingAimStateFB aim{};
+			hand->locate(world, frame_state.predictedDisplayTime, &aim);
+			if (aim.status & XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB)
+				menu_pressed = true;
 		}
+
+		if (menu_pressed and not menu_gesture_was_pressed)
+			toggle_gui();
+		menu_gesture_was_pressed = menu_pressed;
 	}
 
 	query_pool_filled = true;
@@ -1266,6 +1303,32 @@ scene::meta & scenes::stream::get_meta_scene()
 
 	                                {"plots_toggle_1", "/user/hand/left/input/thumbstick/click"},
 	                                {"plots_toggle_2", "/user/hand/right/input/thumbstick/click"},
+	                        },
+	                },
+	                suggested_binding{
+	                        {
+	                                "/interaction_profiles/ext/hand_interaction_ext",
+	                        },
+	                        {
+	                                // Hands-only support: without this block the in-stream GUI is
+	                                // unreachable with hand tracking (no controllers). aim/pose +
+	                                // aim_activate_ext let the index-finger ray point and pinch to click
+	                                //
+	                                // GUI widgets (poke/fingertip-touch too); the .hand wiring in
+	                                // on_focused() is what drives the hand pointer. The PRIMARY menu
+	                                // open/close is the native left "hamburger" gesture, handled in
+	                                // render() via XR_FB_hand_tracking_aim MENU_PRESSED.
+	                                {"left_aim", "/user/hand/left/input/aim/pose"},
+	                                {"left_trigger", "/user/hand/left/input/aim_activate_ext"},
+	                                {"right_aim", "/user/hand/right/input/aim/pose"},
+	                                {"right_trigger", "/user/hand/right/input/aim_activate_ext"},
+	
+	                                // Secondary/backup menu toggle: make a fist with BOTH hands at once
+	                                // (grasp_ext), mirroring the controller "both thumbsticks" toggle. Kept
+	                                // in case the native gesture is unavailable; needs a simultaneous
+	                                // two-hand grasp so it won't fire during normal pointing/typing.
+	                                {"plots_toggle_1", "/user/hand/left/input/grasp_ext/value"},
+	                                {"plots_toggle_2", "/user/hand/right/input/grasp_ext/value"},
 	                        },
 	                },
 	                suggested_binding{
