@@ -30,6 +30,7 @@
 #include "hand_tracker.h"
 #include "passthrough.h"
 #include "space.h"
+#include "xr/meta_boundary_visibility.h"
 
 namespace xr
 {
@@ -47,6 +48,11 @@ class session : public utils::handle<XrSession, xrDestroySession>
 	PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = nullptr;
 
 	PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT = nullptr;
+
+	// XR_META_boundary_visibility (loaded only when the extension is present and
+	// the system reports supportsBoundaryVisibility)
+	PFN_xrRequestBoundaryVisibilityMETA xrRequestBoundaryVisibilityMETA = nullptr;
+	void request_boundary_visibility(XrBoundaryVisibilityMETA visibility);
 
 public:
 	session() = default;

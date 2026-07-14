@@ -19,6 +19,7 @@
 
 #include "session.h"
 
+#include "application.h"
 #include "details/enumerate.h"
 #include "openxr/openxr.h"
 #include "utils/contains.h"
@@ -26,6 +27,7 @@
 #include "xr/system.h"
 #include "xr/to_string.h"
 #include <ranges>
+#include <spdlog/spdlog.h>
 #include <vulkan/vulkan.h>
 #include <openxr/openxr_platform.h>
 
@@ -60,6 +62,9 @@ xr::session::session(xr::instance & inst, xr::system & sys, vk::raii::Instance &
 
 	if (inst.has_extension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))
 		xrPerfSettingsSetPerformanceLevelEXT = inst.get_proc<PFN_xrPerfSettingsSetPerformanceLevelEXT>("xrPerfSettingsSetPerformanceLevelEXT");
+
+	if (inst.has_extension(XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME) and sys.boundary_visibility_supported())
+		xrRequestBoundaryVisibilityMETA = inst.get_proc<PFN_xrRequestBoundaryVisibilityMETA>("xrRequestBoundaryVisibilityMETA");
 }
 
 std::vector<XrReferenceSpaceType> xr::session::get_reference_spaces() const
@@ -369,6 +374,12 @@ void xr::session::enable_passthrough(xr::system & system)
 	{
 		passthrough.emplace<xr::passthrough_alpha_blend>();
 	}
+
+	// XR_META_boundary_visibility: hide the Guardian while passthrough is active,
+	// but only if the user opted in. The runtime enforces the passthrough-active
+	// precondition and returns a benign not-allowed code otherwise.
+	if (application::get_config().suppress_boundary)
+		request_boundary_visibility(XR_BOUNDARY_VISIBILITY_SUPPRESSED_META);
 }
 
 void xr::session::disable_passthrough()
@@ -376,6 +387,20 @@ void xr::session::disable_passthrough()
 	if (std::holds_alternative<std::monostate>(passthrough))
 		return;
 	passthrough.emplace<std::monostate>();
+
+	// Restore the boundary when leaving passthrough (the runtime also re-shows it
+	// automatically when the passthrough layer stops; this is belt-and-suspenders).
+	request_boundary_visibility(XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META);
+}
+
+void xr::session::request_boundary_visibility(XrBoundaryVisibilityMETA visibility)
+{
+	if (not xrRequestBoundaryVisibilityMETA)
+		return;
+
+	XrResult res = CHECK_XR(xrRequestBoundaryVisibilityMETA(id, visibility));
+	if (res == XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META)
+		spdlog::debug("xrRequestBoundaryVisibilityMETA: boundary visibility change not allowed (passthrough layer not active yet)");
 }
 
 void xr::session::set_performance_level(XrPerfSettingsDomainEXT domain, XrPerfSettingsLevelEXT level)
