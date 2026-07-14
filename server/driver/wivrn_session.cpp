@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <magic_enum.hpp>
 #include <multi/comp_multi_interface.h>
 #include <stdexcept>
@@ -718,6 +719,17 @@ void wivrn_session::operator()(from_headset::feedback && feedback)
 void wivrn_session::operator()(from_headset::battery && battery)
 {
 	hmd.update_battery(battery);
+
+	// Forward to the main process for the D-Bus "Battery" property. Battery packets arrive
+	// frequently but the charge fraction moves slowly, so rate-limit: only notify the main
+	// loop on a >= 1% charge change or a present/charging transition.
+	if (std::fabs(battery.charge - last_reported_battery.charge) >= 0.01f or
+	    battery.present != last_reported_battery.present or
+	    battery.charging != last_reported_battery.charging)
+	{
+		last_reported_battery = battery;
+		send_to_main(battery);
+	}
 }
 
 void wivrn_session::operator()(from_headset::visibility_mask_changed && mask)

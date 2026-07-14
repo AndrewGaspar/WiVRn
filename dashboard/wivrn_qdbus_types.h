@@ -58,3 +58,47 @@ public:
 		angleDown = value;
 	}
 };
+
+// Headset battery: matches the D-Bus "Battery" (bbd) property (present, charging, charge[0..1]).
+struct battery_status
+{
+	Q_GADGET
+	Q_PROPERTY(bool present READ getPresent WRITE setPresent)
+	Q_PROPERTY(bool charging READ getCharging WRITE setCharging)
+	Q_PROPERTY(double charge READ getCharge WRITE setCharge)
+	QML_VALUE_TYPE(battery_status)
+public:
+	bool present;
+	bool charging;
+	double charge;
+
+	bool getPresent() const
+	{
+		return present;
+	}
+
+	bool getCharging() const
+	{
+		return charging;
+	}
+
+	double getCharge() const
+	{
+		return charge;
+	}
+
+	void setPresent(bool value)
+	{
+		present = value;
+	}
+
+	void setCharging(bool value)
+	{
+		charging = value;
+	}
+
+	void setCharge(double value)
+	{
+		charge = value;
+	}
+};

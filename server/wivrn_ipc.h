@@ -53,6 +53,7 @@ using packets = std::variant<
         wivrn::from_headset::settings_changed,
         wivrn::from_headset::start_app,
         wivrn::from_headset::stream_tab_changed,
+        wivrn::from_headset::battery,
         headset_connected,
         headset_disconnected,
         server_error>;
