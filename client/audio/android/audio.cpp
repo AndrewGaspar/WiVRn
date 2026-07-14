@@ -143,14 +143,37 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 		return AAUDIO_CALLBACK_RESULT_STOP;
 	}
 
-	size_t frame_size = AAudioStream_getChannelCount(stream) * sizeof(uint16_t);
-	size_t nbytes = frame_size * num_frames;
+	// The server (and the wivrn.source PipeWire node) always treats this stream
+	// as MONO S16 - get_audio_description() reports num_channels = 1. But AAudio
+	// frequently ignores the mono request and opens the mic in STEREO (confirmed
+	// on Quest 3: the record thread opens 2ch front-left/front-right). If we sent
+	// the raw interleaved L,R,L,R frames, the server would frame them as mono S16
+	// and the two channels would land on consecutive mono samples -> a ~24kHz
+	// comb/grit on top of the voice. So downmix to mono here to match the wire
+	// format the rest of the pipeline expects (also halves the mic uplink bytes).
+	const int channels = AAudioStream_getChannelCount(stream);
+	const size_t nbytes = size_t(num_frames) * sizeof(int16_t); // always mono on the wire
 
-	// Real-time constraint: do NOT call into the network here. Copy the samples
-	// into an owning buffer and hand them to the sender thread via the SPSC ring.
-	// The copy is also required because the send path encrypts in place.
+	// Real-time constraint: do NOT call into the network here. Copy/downmix into
+	// an owning buffer and hand it to the sender thread via the SPSC ring.
+	// (An owning copy is also required because the send path encrypts in place.)
 	std::shared_ptr<uint8_t[]> owned(new uint8_t[nbytes]);
-	memcpy(owned.get(), audio_data, nbytes);
+	if (channels <= 1)
+	{
+		memcpy(owned.get(), audio_data, nbytes);
+	}
+	else
+	{
+		const int16_t * in = reinterpret_cast<const int16_t *>(audio_data);
+		int16_t * out = reinterpret_cast<int16_t *>(owned.get());
+		for (int32_t f = 0; f < num_frames; ++f)
+		{
+			int32_t acc = 0;
+			for (int c = 0; c < channels; ++c)
+				acc += in[f * channels + c];
+			out[f] = int16_t(acc / channels);
+		}
+	}
 
 	wivrn::audio_data sample{
 	        .timestamp = self->instance.now(),
@@ -226,6 +249,13 @@ void wivrn::android::audio::build_microphone(AAudioStreamBuilder * builder, int3
 	aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &microphone);
 	if (result != AAUDIO_OK)
 		spdlog::error("Cannot create input stream: {}", AAudio_convertResultToText(result));
+	else
+		// Note the ACTUAL opened format: AAudio may ignore the mono request and
+		// open stereo (Quest 3 does). microphone_data_cb downmixes to mono to
+		// match the server's mono wire format.
+		spdlog::info("Microphone opened: requested {}ch@{}Hz, got {}ch@{}Hz (downmix to mono on send)",
+		             num_channels, sample_rate,
+		             AAudioStream_getChannelCount(microphone), AAudioStream_getSampleRate(microphone));
 	mic_running = false;
 	// Microphone is started manually by a tracking_control packet
 }
