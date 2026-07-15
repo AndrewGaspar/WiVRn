@@ -163,8 +163,15 @@ void xr::session::end_frame(XrTime display_time, const std::vector<XrComposition
 	        .layers = layers.data(),
 	};
 
-	auto lock = queue->lock();
-	CHECK_XR(xrEndFrame(id, &end_info));
+	{
+		auto lock = queue->lock();
+		CHECK_XR(xrEndFrame(id, &end_info));
+	}
+
+	// After the frame (incl. any passthrough layer) is submitted, (re-)assert the
+	// desired boundary visibility. Cheap: a no-op unless the extension is available
+	// and a state change is pending.
+	update_boundary_visibility();
 }
 
 void xr::session::begin_session(XrViewConfigurationType view_config)
@@ -375,11 +382,10 @@ void xr::session::enable_passthrough(xr::system & system)
 		passthrough.emplace<xr::passthrough_alpha_blend>();
 	}
 
-	// XR_META_boundary_visibility: hide the Guardian while passthrough is active,
-	// but only if the user opted in. The runtime enforces the passthrough-active
-	// precondition and returns a benign not-allowed code otherwise.
-	if (application::get_config().suppress_boundary)
-		request_boundary_visibility(XR_BOUNDARY_VISIBILITY_SUPPRESSED_META);
+	// Boundary suppression is (re-)asserted per frame from update_boundary_visibility()
+	// once the passthrough layer is actually rendering; re-arm here so a fresh passthrough
+	// session starts requesting again.
+	boundary_suppression_accepted = false;
 }
 
 void xr::session::disable_passthrough()
@@ -388,19 +394,63 @@ void xr::session::disable_passthrough()
 		return;
 	passthrough.emplace<std::monostate>();
 
-	// Restore the boundary when leaving passthrough (the runtime also re-shows it
-	// automatically when the passthrough layer stops; this is belt-and-suspenders).
-	request_boundary_visibility(XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META);
+	// update_boundary_visibility() will request NOT_SUPPRESSED on the next frame now
+	// that passthrough is off (the runtime also re-shows the boundary automatically).
 }
 
-void xr::session::request_boundary_visibility(XrBoundaryVisibilityMETA visibility)
+XrResult xr::session::request_boundary_visibility(XrBoundaryVisibilityMETA visibility)
+{
+	if (not xrRequestBoundaryVisibilityMETA)
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+	XrResult res = xrRequestBoundaryVisibilityMETA(id, visibility);
+	const char * vis = (visibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META) ? "SUPPRESSED" : "NOT_SUPPRESSED";
+	if (res == XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META)
+		spdlog::info("[guardian] requested {} -> result=XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META (passthrough not rendering yet)", vis);
+	else
+		spdlog::info("[guardian] requested {} -> result={}", vis, xr::to_string(res));
+	return res;
+}
+
+void xr::session::update_boundary_visibility()
 {
 	if (not xrRequestBoundaryVisibilityMETA)
 		return;
 
-	XrResult res = CHECK_XR(xrRequestBoundaryVisibilityMETA(id, visibility));
-	if (res == XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META)
-		spdlog::debug("xrRequestBoundaryVisibilityMETA: boundary visibility change not allowed (passthrough layer not active yet)");
+	const bool passthrough_active = not std::holds_alternative<std::monostate>(passthrough);
+	const bool want_suppressed = passthrough_active and application::get_config().suppress_boundary;
+
+	if (want_suppressed)
+	{
+		// Keep requesting until the runtime accepts (it declines with NOT_ALLOWED
+		// until a passthrough layer is actually rendering). Stop hammering once
+		// accepted; on_boundary_visibility_changed re-arms if it flips back.
+		if (not boundary_suppression_accepted and not boundary_suppression_active)
+		{
+			if (request_boundary_visibility(XR_BOUNDARY_VISIBILITY_SUPPRESSED_META) == XR_SUCCESS)
+				boundary_suppression_accepted = true;
+		}
+	}
+	else
+	{
+		// Passthrough off or the setting was turned off: restore the boundary once.
+		if (boundary_suppression_accepted or boundary_suppression_active)
+		{
+			request_boundary_visibility(XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META);
+			boundary_suppression_accepted = false;
+			boundary_suppression_active = false;
+		}
+	}
+}
+
+void xr::session::on_boundary_visibility_changed(XrBoundaryVisibilityMETA visibility)
+{
+	boundary_suppression_active = (visibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META);
+	// If the runtime re-showed the boundary while we still want it hidden, re-arm so
+	// update_boundary_visibility() requests suppression again.
+	if (not boundary_suppression_active)
+		boundary_suppression_accepted = false;
+	spdlog::info("[guardian] event: boundary now {}", boundary_suppression_active ? "SUPPRESSED" : "NOT_SUPPRESSED");
 }
 
 void xr::session::set_performance_level(XrPerfSettingsDomainEXT domain, XrPerfSettingsLevelEXT level)
