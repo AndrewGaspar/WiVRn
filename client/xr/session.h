@@ -52,7 +52,9 @@ class session : public utils::handle<XrSession, xrDestroySession>
 	// XR_META_boundary_visibility (loaded only when the extension is present and
 	// the system reports supportsBoundaryVisibility)
 	PFN_xrRequestBoundaryVisibilityMETA xrRequestBoundaryVisibilityMETA = nullptr;
-	void request_boundary_visibility(XrBoundaryVisibilityMETA visibility);
+	bool boundary_suppression_accepted = false; // runtime accepted our SUPPRESSED request (stop hammering)
+	bool boundary_suppression_active = false;   // last state reported by the runtime event
+	XrResult request_boundary_visibility(XrBoundaryVisibilityMETA visibility);
 
 public:
 	session() = default;
@@ -103,6 +105,14 @@ public:
 	{
 		return passthrough;
 	}
+
+	// Re-assert boundary suppression each frame while passthrough is live. The
+	// runtime only permits suppression once a passthrough layer is actually being
+	// rendered, so a one-shot request at enable_passthrough time is too early and
+	// returns XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META. Called from
+	// end_frame; cheap and idempotent (stops once accepted, re-arms on the event).
+	void update_boundary_visibility();
+	void on_boundary_visibility_changed(XrBoundaryVisibilityMETA visibility);
 
 	void set_performance_level(XrPerfSettingsDomainEXT, XrPerfSettingsLevelEXT);
 };

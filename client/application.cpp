@@ -1963,8 +1963,7 @@ void application::poll_events()
 				// headers as an XrStructureType enumerator), so it cannot be a case
 				// label without tripping -Wswitch; handle it here instead.
 				if (e.header.type == XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META)
-					spdlog::info("Boundary visibility changed: {}",
-					             e.boundary_visibility_changed.boundaryVisibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META ? "suppressed" : "not suppressed");
+					xr_session.on_boundary_visibility_changed(e.boundary_visibility_changed.boundaryVisibility);
 				else
 					spdlog::info("Received event type {}", xr::to_string(e.header.type));
 				break;
