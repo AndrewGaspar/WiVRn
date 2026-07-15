@@ -26,6 +26,8 @@
 
 #include "spdlog/spdlog.h"
 #include <aaudio/AAudio.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -143,14 +145,56 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 		return AAUDIO_CALLBACK_RESULT_STOP;
 	}
 
-	size_t frame_size = AAudioStream_getChannelCount(stream) * sizeof(uint16_t);
-	size_t nbytes = frame_size * num_frames;
+	// The whole pipeline (server + wivrn.source node) expects MONO S16. But AAudio
+	// opens the Quest mic in STEREO, and the hardware HAL is 32-bit, so the format
+	// we get is not necessarily what we might naively assume. We must NOT force the
+	// system to convert into S16: requesting AAUDIO_FORMAT_PCM_I16 on a 32-bit HAL
+	// makes Android run memcpy_to_i16_from_i32() in AudioRecord::processAudioBuffer,
+	// which SIGSEGVs on this device (crash thread "AudioRecord"). So build_microphone
+	// requests FLOAT (Android's native processing format, no i16 conversion), and
+	// here we QUERY the actually-opened format and downmix to mono S16 OURSELVES,
+	// reading exactly channels*num_frames input elements and writing num_frames S16.
+	const int channels = std::max(1, AAudioStream_getChannelCount(stream));
+	const aaudio_format_t fmt = AAudioStream_getFormat(stream);
+	const size_t nbytes = size_t(num_frames) * sizeof(int16_t); // mono S16 on the wire
 
-	// Real-time constraint: do NOT call into the network here. Copy the samples
-	// into an owning buffer and hand them to the sender thread via the SPSC ring.
-	// The copy is also required because the send path encrypts in place.
 	std::shared_ptr<uint8_t[]> owned(new uint8_t[nbytes]);
-	memcpy(owned.get(), audio_data, nbytes);
+	int16_t * out = reinterpret_cast<int16_t *>(owned.get());
+
+	// Take the first (left) channel only - simplest and crash-proof: no averaging,
+	// no cross-channel math, just one strided read per output frame.
+	switch (fmt)
+	{
+		case AAUDIO_FORMAT_PCM_FLOAT:
+		{
+			const float * in = reinterpret_cast<const float *>(audio_data);
+			for (int32_t f = 0; f < num_frames; ++f)
+			{
+				float v = in[size_t(f) * channels];
+				v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
+				out[f] = int16_t(lrintf(v * 32767.0f));
+			}
+			break;
+		}
+		case AAUDIO_FORMAT_PCM_I16:
+		{
+			const int16_t * in = reinterpret_cast<const int16_t *>(audio_data);
+			for (int32_t f = 0; f < num_frames; ++f)
+				out[f] = in[size_t(f) * channels];
+			break;
+		}
+		case AAUDIO_FORMAT_PCM_I32:
+		{
+			const int32_t * in = reinterpret_cast<const int32_t *>(audio_data);
+			for (int32_t f = 0; f < num_frames; ++f)
+				out[f] = int16_t(in[size_t(f) * channels] >> 16);
+			break;
+		}
+		default:
+			// Unknown format: never over-read - emit silence for this callback.
+			memset(out, 0, nbytes);
+			break;
+	}
 
 	wivrn::audio_data sample{
 	        .timestamp = self->instance.now(),
@@ -214,7 +258,11 @@ void wivrn::android::audio::build_microphone(AAudioStreamBuilder * builder, int3
 	AAudioStreamBuilder_setChannelCount(builder, num_channels);
 	AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
 	AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
-	AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+	// Request FLOAT, not S16. The Quest mic HAL is 32-bit; requesting S16 makes
+	// Android run memcpy_to_i16_from_i32() (AudioRecord::processAudioBuffer), which
+	// SIGSEGVs on this device. FLOAT is Android's native processing format so no
+	// down-conversion runs; microphone_data_cb converts float->S16 mono itself.
+	AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
 	if (application::get_config().mic_unprocessed_audio)
 	{
 		AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_UNPROCESSED);
@@ -226,6 +274,12 @@ void wivrn::android::audio::build_microphone(AAudioStreamBuilder * builder, int3
 	aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &microphone);
 	if (result != AAUDIO_OK)
 		spdlog::error("Cannot create input stream: {}", AAudio_convertResultToText(result));
+	else
+		// Log the ACTUAL opened format/channels: microphone_data_cb handles
+		// FLOAT/I16/I32 and downmixes to mono S16 by taking the first channel.
+		spdlog::info("Microphone opened: {}ch@{}Hz format={} (requested FLOAT; downmix to mono S16, take ch0)",
+		             AAudioStream_getChannelCount(microphone), AAudioStream_getSampleRate(microphone),
+		             (int)AAudioStream_getFormat(microphone));
 	mic_running = false;
 	// Microphone is started manually by a tracking_control packet
 }
