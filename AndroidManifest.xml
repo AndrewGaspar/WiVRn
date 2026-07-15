@@ -59,6 +59,18 @@
     <!-- https://developer.oculus.com/documentation/native/android/mobile-passthrough/ -->
     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
 
+    <!-- TEST-ONLY (guardian-manifest-test branch): unlock enumeration of
+         XR_META_boundary_visibility on Quest. Copied from the only Meta OpenXR SDK
+         sample that calls xrRequestBoundaryVisibilityMETA (XrSceneModel:
+         Samples/XrSamples/XrSceneModel/Projects/Android/AndroidManifest.xml). The
+         extension ships in Meta's meta_openxr_preview tree, so a plain app does not
+         see it; these declarations expose it. Confirmed on retail Horizon OS v206
+         with device experimental mode OFF. com.oculus.feature.PASSTHROUGH is above.
+         NOT for the clean upstreamable guardian-runtime branch. -->
+    <uses-feature android:name="com.oculus.experimental.enabled" android:required="true" />
+    <uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY" />
+    <uses-permission android:name="com.oculus.permission.ACCESS_TRACKING_ENV" />
+
     <!-- See https://hub.vive.com/storage/docs/en-us/ConfigureAppCapabilities.html -->
     <uses-feature android:name="wave.feature.handtracking" android:required="false" />
     <uses-feature android:name="wave.feature.eyetracking" android:required="false" />
