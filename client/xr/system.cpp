@@ -28,6 +28,7 @@
 #include "xr/check.h"
 #include "xr/instance.h"
 #include <cassert>
+#include <spdlog/spdlog.h>
 #include <openxr/openxr_platform.h>
 
 xr::system::system(xr::instance & inst, XrFormFactor formfactor)
@@ -63,6 +64,12 @@ xr::system::system(xr::instance & inst, XrFormFactor formfactor)
 		CHECK_XR(xrGetSystemProperties(inst, id, &prop));
 
 		boundary_visibility_supported_ = boundary_visibility_prop.supportsBoundaryVisibility;
+		spdlog::info("[guardian] boundary_visibility probe: extension enabled, xrGetSystemProperties OK, supportsBoundaryVisibility={}",
+		             (bool)boundary_visibility_supported_);
+	}
+	else
+	{
+		spdlog::info("[guardian] boundary_visibility probe: XR_META_boundary_visibility not enabled, probe skipped (feature unavailable)");
 	}
 
 	body_tracker = xr::body_tracker_supported(inst, *this);
