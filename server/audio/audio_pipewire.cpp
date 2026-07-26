@@ -73,6 +73,7 @@ struct pipewire_device : public audio_device
 	// --- temporary mic-path instrumentation (1 Hz logs, remove after diagnosis) ---
 	// producer side (network thread)
 	uint64_t in_pkts = 0, in_bytes = 0, in_gaps = 0;
+	uint64_t in_zero_samples = 0, in_total_samples = 0; // silence present in RECEIVED audio (client-origin)
 	int64_t in_gap_sum_ns = 0;
 	XrTime in_first_ts = 0, in_last_ts = 0;
 	size_t in_last_bytes = 0, in_pkt_min = SIZE_MAX, in_pkt_max = 0;
@@ -546,6 +547,20 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 		in_pkt_min = std::min(in_pkt_min, size);
 		in_pkt_max = std::max(in_pkt_max, size);
 
+		// DECISIVE metric: how much of the RECEIVED audio is already exact zero?
+		// High here  => the silence originates client-side (AAudio delivering
+		//               silence, or a client capture/downmix bug) - NOT the server.
+		// Low here but high pad on the out side => the server buffer manufactures
+		//               the silence (jitter/prebuffer over-padding).
+		{
+			const int16_t * s = reinterpret_cast<const int16_t *>(sample.payload.data());
+			size_t nsamp = sample.payload.size_bytes() / sizeof(int16_t);
+			for (size_t i = 0; i < nsamp; ++i)
+				if (s[i] == 0)
+					in_zero_samples++;
+			in_total_samples += nsamp;
+		}
+
 		int64_t now = os_monotonic_get_ns();
 		if (in_log_t == 0)
 			in_log_t = now;
@@ -554,7 +569,7 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 			double dt = (now - in_log_t) * 1e-9;
 			double ts_span_ms = (in_last_ts - in_first_ts) * 1e-6;
 			// WARN level on purpose (default global u_log level is WARN; INFO is filtered)
-			U_LOG_W("[mic-diag] in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms",
+			U_LOG_W("[mic-diag] in: %.2fs pkts=%zu bytes=%zuB/s pkt=[%zu..%zu]B ts_span=%.0fms gaps>2ms=%zu gap_sum=%.1fms recv-zero=%.0f%%",
 			        dt,
 			        (size_t)in_pkts,
 			        (size_t)(in_bytes / dt),
@@ -562,8 +577,10 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
 			        in_pkt_max,
 			        ts_span_ms,
 			        (size_t)in_gaps,
-			        in_gap_sum_ns * 1e-6);
+			        in_gap_sum_ns * 1e-6,
+			        in_total_samples ? 100.0 * in_zero_samples / in_total_samples : 0.0);
 			in_pkts = in_bytes = in_gaps = 0;
+			in_zero_samples = in_total_samples = 0;
 			in_gap_sum_ns = 0;
 			in_first_ts = 0;
 			in_pkt_min = SIZE_MAX;
