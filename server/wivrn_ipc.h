@@ -42,6 +42,13 @@ struct headset_connected
 struct headset_disconnected
 {};
 
+// Whether the headset is currently worn, only sent by headsets that support
+// XR_EXT_user_presence (headset_info_packet::user_presence)
+struct user_presence
+{
+	bool present;
+};
+
 struct server_error
 {
 	std::string where;
@@ -56,6 +63,7 @@ using packets = std::variant<
         wivrn::from_headset::battery,
         headset_connected,
         headset_disconnected,
+        user_presence,
         server_error>;
 } // namespace from_monado
 

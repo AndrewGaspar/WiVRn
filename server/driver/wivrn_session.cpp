@@ -287,6 +287,18 @@ xrt_result_t wivrn::wivrn_session::create_session(std::unique_ptr<wivrn_connecti
 	const auto & info = self->get_info();
 	send_to_main(info);
 
+	// Seed the main process with the initial presence state. Headsets that do not support
+	// XR_EXT_user_presence never report presence at all, and the main process then assumes
+	// that the headset is worn for the whole session.
+	if (info.user_presence)
+	{
+		bool present = true;
+		self->hmd.get_presence(&present);
+		send_to_main(from_monado::user_presence{
+		        .present = present,
+		});
+	}
+
 	auto sys_info{self->compositor.sys_info()};
 	auto xret = comp_multi_create_system_compositor(&self->compositor.base, &self->app_pacers, &compositor::get_view_config, &sys_info, false, out_xsysc);
 	if (xret != XRT_SUCCESS)
@@ -768,6 +780,11 @@ void wivrn_session::operator()(from_headset::session_state_changed && event)
 }
 void wivrn_session::operator()(from_headset::user_presence_changed && event)
 {
+	// the main process gates its idle inhibitor on this
+	send_to_main(from_monado::user_presence{
+	        .present = event.present,
+	});
+
 	if (hmd.update_presence(event.present))
 		push_event(
 		        {

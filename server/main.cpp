@@ -225,6 +225,10 @@ std::optional<avahi_publisher> publisher;
 std::optional<sleep_inhibitor> sleep_inhibitor_;
 std::optional<sleep_inhibitor> idle_inhibitor_;
 bool headset_is_connected = false;
+// Last presence reported by the headset, and whether it reported one at all: headsets
+// without XR_EXT_user_presence never do, and are then assumed to be worn.
+bool headset_is_worn = true;
+bool headset_reports_presence = false;
 
 void update_inhibitors();
 void set_inhibitors_connected(bool connected);
@@ -528,7 +532,21 @@ void update_inhibitors()
 
 void set_inhibitors_connected(bool connected)
 {
+	if (connected and not headset_is_connected)
+	{
+		// New connection: assume the headset is worn until it tells us otherwise
+		headset_is_worn = true;
+		headset_reports_presence = false;
+	}
+
 	headset_is_connected = connected;
+	update_inhibitors();
+}
+
+void set_headset_worn(bool worn)
+{
+	headset_reports_presence = true;
+	headset_is_worn = worn;
 	update_inhibitors();
 }
 
@@ -579,6 +597,9 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 		                   [&](const wivrn::from_headset::battery & b) {
 			                   wivrn_server_set_battery(dbus_server,
 			                                            g_variant_new("(bbd)", b.present, b.charging, (double)b.charge));
+		                   },
+		                   [&](const from_monado::user_presence & p) {
+			                   set_headset_worn(p.present);
 		                   },
 		                   [&](const from_monado::server_error & e) {
 			                   wivrn_server_emit_server_error(dbus_server, e.where.c_str(), e.message.c_str());
