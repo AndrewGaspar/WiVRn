@@ -122,6 +122,34 @@ How to publish the service over the network, `avahi` or null.
 
 If set to null, service will not be published and address has to be entered manually on the headset.
 
+## `inhibit`
+Default value: `session`
+
+What a connected headset prevents the computer from doing, through the `Inhibit` method of
+`org.freedesktop.login1`.
+
+| Value | Suspend | Idle (screen dimming, screen saver, screen lock…) |
+| --- | --- | --- |
+| `session` | blocked while a headset is connected | blocked while a headset is connected |
+| `worn` | blocked while a headset is connected | blocked only while the headset is worn |
+| `sleep-only` | blocked while a headset is connected | never blocked |
+| `none` or null | never blocked | never blocked |
+
+`worn` requires a headset that supports `XR_EXT_user_presence`. Headsets that do not report
+user presence are considered worn for the whole connection, and therefore behave as with
+`session`.
+
+With `worn`, taking the headset off releases the idle inhibitor and the desktop idle timers
+restart from zero, so the usual delay before the screen saver or the screen lock applies;
+putting the headset back on before they expire cancels them.
+
+### Example
+```json
+{
+	"inhibit": "worn"
+}
+```
+
 ## `openvr-compat-path`
 Default value: unset
 

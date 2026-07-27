@@ -229,6 +229,8 @@ bool headset_is_connected = false;
 // without XR_EXT_user_presence never do, and are then assumed to be worn.
 bool headset_is_worn = true;
 bool headset_reports_presence = false;
+// Refreshed from the configuration when a headset connects
+inhibit_policy inhibit = inhibit_policy::session;
 
 void update_inhibitors();
 void set_inhibitors_connected(bool connected);
@@ -514,10 +516,43 @@ gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data)
 	return G_SOURCE_CONTINUE;
 }
 
+// Whether the headset should be considered worn: headsets that do not support
+// XR_EXT_user_presence never report presence, and are then always considered worn so
+// that they keep the behaviour of the "session" policy.
+bool assume_worn()
+{
+	return headset_is_worn or not headset_reports_presence;
+}
+
+const char * idle_inhibit_reason()
+{
+	if (not headset_is_connected)
+		return "no headset connected";
+
+	switch (inhibit)
+	{
+		case inhibit_policy::none:
+			return "disabled by configuration";
+		case inhibit_policy::sleep_only:
+			return "only sleep is inhibited by configuration";
+		case inhibit_policy::session:
+			return "a headset is connected";
+		case inhibit_policy::worn:
+			if (not headset_reports_presence)
+				return "headset does not report user presence";
+			return headset_is_worn ? "headset is worn" : "headset is not worn";
+	}
+
+	return "unknown";
+}
+
 void update_inhibitors()
 {
-	const bool want_sleep = headset_is_connected;
-	const bool want_idle = headset_is_connected;
+	const bool want_sleep = headset_is_connected and inhibit != inhibit_policy::none;
+
+	const bool want_idle = headset_is_connected and
+	                       (inhibit == inhibit_policy::session or
+	                        (inhibit == inhibit_policy::worn and assume_worn()));
 
 	if (want_sleep and not sleep_inhibitor_)
 		sleep_inhibitor_.emplace("sleep");
@@ -525,9 +560,15 @@ void update_inhibitors()
 		sleep_inhibitor_.reset();
 
 	if (want_idle and not idle_inhibitor_)
+	{
+		std::cerr << "Inhibiting idle: " << idle_inhibit_reason() << std::endl;
 		idle_inhibitor_.emplace("idle");
+	}
 	else if (not want_idle and idle_inhibitor_)
+	{
+		std::cerr << "Releasing idle inhibitor: " << idle_inhibit_reason() << std::endl;
 		idle_inhibitor_.reset();
+	}
 }
 
 void set_inhibitors_connected(bool connected)
@@ -537,6 +578,7 @@ void set_inhibitors_connected(bool connected)
 		// New connection: assume the headset is worn until it tells us otherwise
 		headset_is_worn = true;
 		headset_reports_presence = false;
+		inhibit = configuration().inhibit;
 	}
 
 	headset_is_connected = connected;

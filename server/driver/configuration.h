@@ -41,6 +41,19 @@ enum class service_publication
 	avahi,
 };
 
+// What a connected headset prevents the computer from doing
+enum class inhibit_policy
+{
+	// nothing
+	none,
+	// suspend, for the whole connection
+	sleep_only,
+	// suspend and idle (screen dimming, screen saver, screen lock…), for the whole connection
+	session,
+	// suspend for the whole connection, idle only while the headset is worn
+	worn,
+};
+
 struct configuration
 {
 	struct encoder
@@ -62,6 +75,7 @@ struct configuration
 	int port = wivrn::default_port;
 	std::string hostname = wivrn::hostname();
 	service_publication publication = service_publication::avahi;
+	inhibit_policy inhibit = inhibit_policy::session;
 
 	// monostate: default value, string: user defined, nullptr: disabled
 	std::variant<std::monostate, std::string, std::nullptr_t> openvr_compat_path;

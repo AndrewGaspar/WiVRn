@@ -76,6 +76,17 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
                 {service_publication::avahi, "avahi"},
         })
 
+NLOHMANN_JSON_SERIALIZE_ENUM(
+        inhibit_policy,
+        {
+                {inhibit_policy(-1), ""},
+                {inhibit_policy::none, nullptr},
+                {inhibit_policy::none, "none"},
+                {inhibit_policy::sleep_only, "sleep-only"},
+                {inhibit_policy::session, "session"},
+                {inhibit_policy::worn, "worn"},
+        })
+
 void configuration::set_config_file(const std::filesystem::path & path)
 {
 	config_file = resolve_path(path);
@@ -215,6 +226,14 @@ configuration::configuration()
 			publication = *it;
 			if (publication == service_publication(-1))
 				throw std::runtime_error("invalid service publication " + it->get<std::string>());
+		}
+
+		if (auto it = json.find("inhibit"); it != json.end())
+		{
+			auto policy = it->get<inhibit_policy>();
+			if (policy == inhibit_policy(-1))
+				throw std::runtime_error("invalid inhibit policy " + it->get<std::string>());
+			inhibit = policy;
 		}
 
 		if (auto it = json.find("openvr-compat-path"); it != json.end())
