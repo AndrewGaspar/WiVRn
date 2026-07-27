@@ -84,10 +84,31 @@ Default value: unset
 Manually specify the device for encoding, can be used to offload encode to an iGPU. Device shall be in the form "/dev/dri/renderD128".
 
 
-### `options` (very advanced), only for vaapi
+### `options` (very advanced)
 Default value: unset
 
-Json object of additional options to pass directly to ffmpeg `avcodec_open2`'s `option` parameter.
+Json object of additional encoder-specific options, the recognized keys depend on the encoder.
+
+For `vaapi`, the options are passed directly to ffmpeg `avcodec_open2`'s `option` parameter.
+
+For `nvenc`, the only recognized key is `min-qp`.
+
+#### `min-qp`, only for nvenc
+Default value: `"18"`
+
+Lower bound on the quantization parameter, as a string holding an integer in `[0, 51]`, `"0"` disables the bound.
+
+Rate control is constant bitrate, so without a lower bound on the quantization parameter the encoder has no reason to ever stop lowering it: content that is already visually lossless still costs the full bitrate. Setting a bound lets the encoder undershoot the target once the picture is good enough, and leaves the rate control mode, the VBV and therefore latency untouched. Raise it to save more bandwidth on static content, lower it if fine detail (small text) looks soft.
+
+```json
+{
+	"encoder": {
+		"encoder": "nvenc",
+		"codec": "h265",
+		"options": { "min-qp": "18" }
+	}
+}
+```
 
 ## `application`
 Default value: unset

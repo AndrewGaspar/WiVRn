@@ -32,6 +32,7 @@ bool operator==(const GUID & l, const GUID & r)
 }
 
 #include <algorithm>
+#include <charconv>
 #include <stdexcept>
 
 #define NVENC_CHECK_NOENCODER(x)                                          \
@@ -130,6 +131,33 @@ static void check_profile_guid_supported(std::shared_ptr<video_encoder_nvenc_sha
 	}
 }
 
+// Lower bound on the quantization parameter, that is, an upper bound on quality.
+//
+// Rate control is CBR with no quality ceiling of any kind, so the controller has no
+// reason to ever stop lowering the QP: on content that is already visually lossless
+// (a mostly static desktop) it keeps spending the whole budget for no visible gain.
+// A QP floor leaves the rate control mode, the VBV and therefore the entire latency
+// profile untouched, and merely allows the encoder to undershoot the target once the
+// picture is good enough.
+//
+// 0 disables the floor, restoring the previous behaviour.
+static constexpr uint32_t default_min_qp = 18;
+
+static uint32_t get_min_qp(const encoder_settings & settings)
+{
+	auto it = settings.options.find("min-qp");
+	if (it == settings.options.end())
+		return default_min_qp;
+
+	const auto & str = it->second;
+	uint32_t value;
+	auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), value);
+	if (ec != std::errc{} or ptr != str.data() + str.size() or value > 51)
+		throw std::runtime_error("nvenc: invalid min-qp value \"" + str + "\", expected an integer in [0, 51]");
+
+	return value;
+}
+
 NV_ENC_RC_PARAMS video_encoder_nvenc::get_rc_params(uint64_t bitrate, float framerate)
 {
 	return {
@@ -137,7 +165,9 @@ NV_ENC_RC_PARAMS video_encoder_nvenc::get_rc_params(uint64_t bitrate, float fram
 	        .averageBitRate = static_cast<uint32_t>(bitrate),
 	        .vbvBufferSize = static_cast<uint32_t>(bitrate / framerate * 2.0f),
 	        .vbvInitialDelay = static_cast<uint32_t>(bitrate / framerate),
+	        .enableMinQP = min_qp ? 1u : 0u,
 	        .enableLookahead = 0,
+	        .minQP = {.qpInterP = min_qp, .qpInterB = min_qp, .qpIntra = min_qp},
 	        .lowDelayKeyFrameScale = 1,
 	        .multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION};
 }
@@ -168,7 +198,8 @@ video_encoder_nvenc::video_encoder_nvenc(
         cmd_pool{make_cmd_pool(vk, stream_idx)},
         shared_state(video_encoder_nvenc_shared_state::get()),
         fps(settings.fps),
-        bitrate(settings.bitrate)
+        bitrate(settings.bitrate),
+        min_qp(get_min_qp(settings))
 {
 	if (settings.bit_depth != 8 && settings.bit_depth != 10)
 		throw std::runtime_error("nvenc encoder only supports 8-bit and 10-bit encoding");
@@ -219,6 +250,9 @@ video_encoder_nvenc::video_encoder_nvenc(
 	config.rcParams.enableAQ = 1;
 	config.rcParams.enableNonRefP = 1;
 
+	if (min_qp)
+		U_LOG_I("nvenc: stream %d: minimum QP %u", stream_idx, min_qp);
+
 	config.gopLength = NVENC_INFINITE_GOPLENGTH;
 	config.frameIntervalP = 1;
 
@@ -264,12 +298,20 @@ video_encoder_nvenc::video_encoder_nvenc(
 		codec_config.intraRefreshCnt = intra_refresh_cnt;
 	};
 
+	// Filler data pads every undershoot back up to averageBitRate, which would make the
+	// QP floor above a no-op on the wire. The P4 / ULTRA_LOW_LATENCY preset leaves it
+	// disabled — checked by reading back nvEncGetEncodePresetConfigEx on driver
+	// 610.43.03, for H.264 and HEVC alike — but the preset is copied into `config`
+	// wholesale and nothing else here touches encodeCodecConfig, so be explicit rather
+	// than depend on a driver default staying put. AV1 has no equivalent field in the
+	// NVENC API version this builds against.
 	switch (settings.codec)
 	{
 		case video_codec::h264:
 			if (bitDepth != NV_ENC_BIT_DEPTH_8)
 				throw std::runtime_error("nvenc: selected codec only supports 8-bit encoding");
 
+			config.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
 			config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
 			config.encodeCodecConfig.h264Config.maxNumRefFrames = 0;
 			config.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = 1;
@@ -287,6 +329,7 @@ video_encoder_nvenc::video_encoder_nvenc(
 			config.encodeCodecConfig.hevcConfig.inputBitDepth = bitDepth;
 			config.encodeCodecConfig.hevcConfig.outputBitDepth = bitDepth;
 
+			config.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
 			config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
 			config.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB = 0;
 			config.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = 1;

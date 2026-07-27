@@ -55,6 +55,7 @@ private:
 
 	float fps;
 	uint64_t bitrate;
+	uint32_t min_qp;
 	int bytesPerPixel = 1;
 
 	NV_ENC_RC_PARAMS get_rc_params(uint64_t bitrate, float framerate);
