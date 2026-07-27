@@ -18,11 +18,19 @@
 
 #pragma once
 
+#include <string>
+
 class sleep_inhibitor
 {
 	int fd = -1;
 
 public:
-	sleep_inhibitor();
+	// what: colon separated list of logind inhibitor types, such as "sleep", "idle" or "sleep:idle"
+	explicit sleep_inhibitor(const std::string & what,
+	                         const std::string & why = "A WiVRn session is active");
+
+	sleep_inhibitor(const sleep_inhibitor &) = delete;
+	sleep_inhibitor & operator=(const sleep_inhibitor &) = delete;
+
 	~sleep_inhibitor();
 };

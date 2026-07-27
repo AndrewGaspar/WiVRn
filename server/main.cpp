@@ -219,7 +219,15 @@ WivrnServer * dbus_server;
  */
 std::optional<active_runtime> runtime_setter;
 std::optional<avahi_publisher> publisher;
-std::optional<sleep_inhibitor> inhibitor;
+// logind inhibitors: "sleep" protects a live session from suspend, "idle" keeps the
+// desktop from dimming/locking. They are separate objects so that their lifetimes can
+// differ, see update_inhibitors().
+std::optional<sleep_inhibitor> sleep_inhibitor_;
+std::optional<sleep_inhibitor> idle_inhibitor_;
+bool headset_is_connected = false;
+
+void update_inhibitors();
+void set_inhibitors_connected(bool connected);
 
 gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data);
 void stop_listening();
@@ -502,6 +510,28 @@ gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data)
 	return G_SOURCE_CONTINUE;
 }
 
+void update_inhibitors()
+{
+	const bool want_sleep = headset_is_connected;
+	const bool want_idle = headset_is_connected;
+
+	if (want_sleep and not sleep_inhibitor_)
+		sleep_inhibitor_.emplace("sleep");
+	else if (not want_sleep and sleep_inhibitor_)
+		sleep_inhibitor_.reset();
+
+	if (want_idle and not idle_inhibitor_)
+		idle_inhibitor_.emplace("idle");
+	else if (not want_idle and idle_inhibitor_)
+		idle_inhibitor_.reset();
+}
+
+void set_inhibitors_connected(bool connected)
+{
+	headset_is_connected = connected;
+	update_inhibitors();
+}
+
 gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 {
 	auto packet = wivrn_ipc_socket_main_loop->receive();
@@ -510,7 +540,7 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 		std::visit(utils::overloaded{
 		                   [&](const wivrn::from_headset::headset_info_packet & info) {
 			                   on_headset_info_packet(info);
-			                   inhibitor.emplace();
+			                   set_inhibitors_connected(true);
 			                   wivrn_server_set_headset_connected(dbus_server, true);
 		                   },
 		                   [&](const wivrn::from_headset::settings_changed & settings) {
@@ -533,12 +563,12 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 		                   },
 		                   [&](const from_monado::headset_connected &) {
 			                   stop_publishing();
-			                   inhibitor.emplace();
+			                   set_inhibitors_connected(true);
 			                   wivrn_server_set_headset_connected(dbus_server, true);
 		                   },
 		                   [&](const from_monado::headset_disconnected &) {
 			                   start_publishing();
-			                   inhibitor.reset();
+			                   set_inhibitors_connected(false);
 			                   wivrn_server_set_headset_connected(dbus_server, false);
 			                   wivrn_server_set_client_tab(dbus_server, "");
 			                   wivrn_server_set_battery(dbus_server, g_variant_new("(bbd)", FALSE, FALSE, 0.0));

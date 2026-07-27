@@ -22,7 +22,7 @@
 #include <iostream>
 #include <unistd.h>
 
-sleep_inhibitor::sleep_inhibitor()
+sleep_inhibitor::sleep_inhibitor(const std::string & what, const std::string & why)
 {
 	GError * error = nullptr;
 	GDBusProxy * proxy = g_dbus_proxy_new_for_bus_sync(
@@ -49,10 +49,10 @@ sleep_inhibitor::sleep_inhibitor()
 	        "Inhibit",
 	        g_variant_new(
 	                "(ssss)",
-	                "sleep:idle",                // What
-	                "WiVRn",                     // Who
-	                "A WiVRn session is active", // Why
-	                "block"),                    // Mode
+	                what.c_str(), // What
+	                "WiVRn",      // Who
+	                why.c_str(),  // Why
+	                "block"),     // Mode
 	        G_DBUS_CALL_FLAGS_NONE,
 	        -1,       // timeout_msec
 	        nullptr,  // fd_list
@@ -62,7 +62,7 @@ sleep_inhibitor::sleep_inhibitor()
 
 	if (error)
 	{
-		std::cerr << "Cannot inhibit sleep: " << error->message << std::endl;
+		std::cerr << "Cannot inhibit " << what << ": " << error->message << std::endl;
 		g_error_free(error);
 		return;
 	}
