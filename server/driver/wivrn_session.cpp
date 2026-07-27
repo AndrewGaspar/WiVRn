@@ -287,17 +287,9 @@ xrt_result_t wivrn::wivrn_session::create_session(std::unique_ptr<wivrn_connecti
 	const auto & info = self->get_info();
 	send_to_main(info);
 
-	// Seed the main process with the initial presence state. Headsets that do not support
-	// XR_EXT_user_presence never report presence at all, and the main process then assumes
-	// that the headset is worn for the whole session.
-	if (info.user_presence)
-	{
-		bool present = true;
-		self->hmd.get_presence(&present);
-		send_to_main(from_monado::user_presence{
-		        .present = present,
-		});
-	}
+	// Seed the main process with the initial wear state: a headset that has just connected
+	// is assumed to be worn, the packets that say otherwise come later.
+	self->update_wear_state();
 
 	auto sys_info{self->compositor.sys_info()};
 	auto xret = comp_multi_create_system_compositor(&self->compositor.base, &self->app_pacers, &compositor::get_view_config, &sys_info, false, out_xsysc);
@@ -381,11 +373,11 @@ void wivrn_session::pause_session()
 	update_client_states(false, false);
 
 	if (get_info().user_presence)
-	{
-		(*this)(from_headset::user_presence_changed{
-		        .present = false,
-		});
-	}
+		set_presence(false);
+
+	// A paused session displays nothing, whether or not the headset is on a head
+	wear_visible = false;
+	update_wear_state();
 
 	// pause session components
 
@@ -431,11 +423,16 @@ void wivrn_session::resume_session()
 	compositor.resume();
 
 	if (get_info().user_presence)
-	{
-		(*this)(from_headset::user_presence_changed{
-		        .present = true,
-		});
-	}
+		set_presence(true);
+
+	// Start the wear state over, as on a new connection: assume worn, and forget a presence
+	// that was reported before the interruption rather than trusting it across it. The
+	// client sends its session state when the stream restarts, and a headset that
+	// reconnected while sitting on a desk is corrected then.
+	wear_presence_reported = false;
+	wear_present = true;
+	wear_visible = true;
+	update_wear_state();
 
 	(*this)(from_headset::get_application_list{
 	        .language = get_info().language,
@@ -777,22 +774,60 @@ void wivrn_session::operator()(from_headset::session_state_changed && event)
 	}
 
 	update_client_states(visible, focused);
+
+	wear_visible = visible;
+	update_wear_state();
 }
+
 void wivrn_session::operator()(from_headset::user_presence_changed && event)
 {
-	// the main process gates its idle inhibitor on this
-	send_to_main(from_monado::user_presence{
-	        .present = event.present,
-	});
+	// A presence report from the headset itself, unlike the one synthesized on pause and
+	// resume: from now on it is authoritative for the wear state.
+	wear_presence_reported = true;
+	wear_present = event.present;
 
-	if (hmd.update_presence(event.present))
+	set_presence(event.present);
+	update_wear_state();
+}
+
+void wivrn_session::set_presence(bool present)
+{
+	if (hmd.update_presence(present))
 		push_event(
 		        {
 		                .presence_change = {
 		                        .type = XRT_SESSION_EVENT_USER_PRESENCE_CHANGE,
-		                        .is_user_present = event.present,
+		                        .is_user_present = present,
 		                },
 		        });
+}
+
+// Tells the main process, which gates its idle inhibitor on it, whether the headset is on
+// the user's head.
+//
+// XR_EXT_user_presence is the direct answer, but a headset can advertise it and then never
+// send an event (observed on Quest 3, where the client reports supportsUserPresence but no
+// XrEventDataUserPresenceChangedEXT ever arrives). The session state is the signal every
+// client reports: a headset that is taken off stops presenting the streaming app, and its
+// session stops being visible. Both have to say "in use" for the headset to count as worn,
+// so a presence-capable headset is still believed when it says that it was taken off while
+// its client kept a visible session.
+void wivrn_session::update_wear_state()
+{
+	const bool worn = wear_visible and (wear_present or not wear_presence_reported);
+
+	if (wear_sent == worn)
+		return;
+	wear_sent = worn;
+
+	U_LOG_I("Headset is %s (presence: %s, session: %s)",
+	        worn ? "worn" : "not worn",
+	        wear_presence_reported ? (wear_present ? "present" : "absent") : "not reported",
+	        wear_visible ? "visible" : "hidden");
+
+	send_to_main(from_monado::headset_wear{
+	        .worn = worn,
+	});
 }
 
 void wivrn_session::operator()(from_headset::refresh_rate_changed && event)

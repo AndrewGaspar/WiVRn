@@ -225,6 +225,19 @@ private:
 	// used to rate-limit notifications (present=false so the first real packet is sent).
 	from_headset::battery last_reported_battery{};
 
+	// Wear state forwarded to the main process, which gates its idle inhibitor on it.
+	// wear_present is only meaningful once the headset has actually reported presence,
+	// see update_wear_state().
+	bool wear_presence_reported = false;
+	bool wear_present = true;
+	bool wear_visible = true;
+	std::optional<bool> wear_sent;
+
+	// Updates the HMD presence and notifies OpenXR clients, without recording that the
+	// headset reported it: also used for the presence synthesized on pause and resume.
+	void set_presence(bool present);
+	void update_wear_state();
+
 	// checks if a headset is usable with this session
 	std::pair<bool, std::optional<std::string>> validate_headset_info(const from_headset::headset_info_packet & info);
 

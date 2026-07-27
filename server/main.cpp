@@ -225,10 +225,10 @@ std::optional<avahi_publisher> publisher;
 std::optional<sleep_inhibitor> sleep_inhibitor_;
 std::optional<sleep_inhibitor> idle_inhibitor_;
 bool headset_is_connected = false;
-// Last presence reported by the headset, and whether it reported one at all: headsets
-// without XR_EXT_user_presence never do, and are then assumed to be worn.
+// Last wear state received from the monado process, and whether one was received at all:
+// a headset that has not reported yet is assumed to be worn.
 bool headset_is_worn = true;
-bool headset_reports_presence = false;
+bool headset_wear_known = false;
 // Refreshed from the configuration when a headset connects
 inhibit_policy inhibit = inhibit_policy::session;
 
@@ -516,12 +516,11 @@ gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data)
 	return G_SOURCE_CONTINUE;
 }
 
-// Whether the headset should be considered worn: headsets that do not support
-// XR_EXT_user_presence never report presence, and are then always considered worn so
-// that they keep the behaviour of the "session" policy.
+// Whether the headset should be considered worn: a headset that has not reported its wear
+// state yet is considered worn, so that "worn" is never worse than "session".
 bool assume_worn()
 {
-	return headset_is_worn or not headset_reports_presence;
+	return headset_is_worn or not headset_wear_known;
 }
 
 const char * idle_inhibit_reason()
@@ -538,8 +537,8 @@ const char * idle_inhibit_reason()
 		case inhibit_policy::session:
 			return "a headset is connected";
 		case inhibit_policy::worn:
-			if (not headset_reports_presence)
-				return "headset does not report user presence";
+			if (not headset_wear_known)
+				return "headset has not reported whether it is worn";
 			return headset_is_worn ? "headset is worn" : "headset is not worn";
 	}
 
@@ -577,7 +576,7 @@ void set_inhibitors_connected(bool connected)
 	{
 		// New connection: assume the headset is worn until it tells us otherwise
 		headset_is_worn = true;
-		headset_reports_presence = false;
+		headset_wear_known = false;
 		inhibit = configuration().inhibit;
 	}
 
@@ -587,7 +586,7 @@ void set_inhibitors_connected(bool connected)
 
 void set_headset_worn(bool worn)
 {
-	headset_reports_presence = true;
+	headset_wear_known = true;
 	headset_is_worn = worn;
 	update_inhibitors();
 }
@@ -640,8 +639,8 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   wivrn_server_set_battery(dbus_server,
 			                                            g_variant_new("(bbd)", b.present, b.charging, (double)b.charge));
 		                   },
-		                   [&](const from_monado::user_presence & p) {
-			                   set_headset_worn(p.present);
+		                   [&](const from_monado::headset_wear & w) {
+			                   set_headset_worn(w.worn);
 		                   },
 		                   [&](const from_monado::server_error & e) {
 			                   wivrn_server_emit_server_error(dbus_server, e.where.c_str(), e.message.c_str());

@@ -135,13 +135,16 @@ What a connected headset prevents the computer from doing, through the `Inhibit`
 | `sleep-only` | blocked while a headset is connected | never blocked |
 | `none` or null | never blocked | never blocked |
 
-`worn` requires a headset that supports `XR_EXT_user_presence`. Headsets that do not report
-user presence are considered worn for the whole connection, and therefore behave as with
-`session`.
-
 With `worn`, taking the headset off releases the idle inhibitor and the desktop idle timers
 restart from zero, so the usual delay before the screen saver or the screen lock applies;
 putting the headset back on before they expire cancels them.
+
+The headset counts as worn while it reports user presence (`XR_EXT_user_presence`, when it
+supports it and actually sends the events) *and* its session is visible. The session stops
+being visible when the headset is taken off, but also when the client is put in the
+background, so switching to another application on the headset also releases the idle
+inhibitor. Until the headset has reported either, it is considered worn, so `worn` is never
+worse than `session`.
 
 ### Example
 ```json
