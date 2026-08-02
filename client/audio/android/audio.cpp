@@ -26,6 +26,15 @@
 
 #include "spdlog/spdlog.h"
 #include <aaudio/AAudio.h>
+#include <chrono>
+
+#if WIVRN_MIC_SILENCE_WATCHDOG
+namespace
+{
+// How often the watchdog thread samples the state of the capture stream.
+const auto mic_watchdog_poll_interval = std::chrono::milliseconds(1000);
+} // namespace
+#endif
 
 void wivrn::android::audio::exit()
 {
@@ -132,6 +141,16 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 	// Copy data because we encrypt in-place, we don't want to write on the input data
 	thread_local std::vector<uint8_t> data_copy;
 	data_copy.assign(audio_data, audio_data + frame_size * num_frames);
+
+#if WIVRN_MIC_SILENCE_WATCHDOG
+	// Feed the silence watchdog. Must be done before send_control, which
+	// encrypts the buffer in place.
+	self->mic_data_callbacks.fetch_add(1, std::memory_order_relaxed);
+	if (not self->mic_has_signal.load(std::memory_order_relaxed) and
+	    has_audio_signal(data_copy.data(), data_copy.size()))
+		self->mic_has_signal.store(true, std::memory_order_relaxed);
+#endif
+
 	try
 	{
 		self->session.send_control(wivrn::audio_data{
@@ -152,6 +171,14 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 
 void wivrn::android::audio::build_microphone(AAudioStreamBuilder * builder, int32_t sample_rate, int32_t num_channels)
 {
+#if WIVRN_MIC_SILENCE_WATCHDOG
+	mic_sample_rate = sample_rate;
+	mic_num_channels = num_channels;
+	// The new stream has not captured anything yet.
+	mic_has_signal = false;
+	mic_stream_generation.fetch_add(1);
+#endif
+
 	AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
 	AAudioStreamBuilder_setSampleRate(builder, sample_rate);
 	AAudioStreamBuilder_setChannelCount(builder, num_channels);
@@ -235,6 +262,154 @@ void wivrn::android::audio::recreate_stream(AAudioStreamStruct * stream)
 	});
 }
 
+#if WIVRN_MIC_SILENCE_WATCHDOG
+bool wivrn::android::audio::reopen_microphone()
+{
+	std::unique_lock lock(mutex);
+
+	if (exiting)
+		return false;
+
+	AAudioStream * stream = microphone;
+	if (not stream)
+		return false;
+
+	bool was_running = mic_running;
+
+	// Publish the closed state first: set_mic_state() checks it without the
+	// mutex.
+	microphone = nullptr;
+	AAudioStream_requestStop(stream);
+	AAudioStream_close(stream);
+
+	AAudioStreamBuilder * builder;
+	aaudio_result_t result = AAudio_createStreamBuilder(&builder);
+	if (result != AAUDIO_OK)
+	{
+		spdlog::error("Cannot create stream builder: {}", AAudio_convertResultToText(result));
+		return false;
+	}
+
+	// Same builder path as the initial open: identical format, preset and
+	// sharing mode.
+	build_microphone(builder, mic_sample_rate, mic_num_channels);
+	AAudioStreamBuilder_delete(builder);
+
+	if (not microphone)
+		return false;
+
+	if (was_running)
+		set_mic_state(true);
+
+	return true;
+}
+
+void wivrn::android::audio::mic_watchdog_main()
+{
+	const auto epoch = std::chrono::steady_clock::now();
+	auto now_ms = [&]() {
+		return (mic_silence_watchdog::time_ms)std::chrono::duration_cast<std::chrono::milliseconds>(
+		               std::chrono::steady_clock::now() - epoch)
+		        .count();
+	};
+
+	mic_silence_watchdog watchdog;
+	bool was_running = false;
+	uint64_t generation = mic_stream_generation;
+
+	while (true)
+	{
+		{
+			std::unique_lock lock(mic_watchdog_mutex);
+			mic_watchdog_cv.wait_for(lock, mic_watchdog_poll_interval, [&]() { return mic_watchdog_stop; });
+			if (mic_watchdog_stop)
+				return;
+		}
+
+		if (exiting)
+			return;
+
+		// A stream was opened behind our back (AAudio error callback): watch it
+		// from scratch, it is a new draw in the same lottery.
+		if (uint64_t gen = mic_stream_generation; gen != generation)
+		{
+			generation = gen;
+			was_running = mic_running;
+			if (was_running)
+				watchdog.mic_started(now_ms(), mic_data_callbacks);
+			else
+				watchdog.mic_stopped();
+		}
+
+		// The microphone is started and stopped by the server, watch it only
+		// while it is supposed to be capturing.
+		bool running = mic_running;
+		if (running != was_running)
+		{
+			was_running = running;
+			if (running)
+				watchdog.mic_started(now_ms(), mic_data_callbacks);
+			else
+				watchdog.mic_stopped();
+		}
+		if (not running)
+			continue;
+
+		auto silence = watchdog.current_timeout();
+		switch (watchdog.poll(now_ms(), mic_data_callbacks, mic_has_signal))
+		{
+			case mic_silence_watchdog::action::none:
+				break;
+
+			case mic_silence_watchdog::action::recovered:
+				if (watchdog.reopen_count() > 0)
+					spdlog::info("Microphone: capture recovered after {} re-open(s)", watchdog.reopen_count());
+				break;
+
+			case mic_silence_watchdog::action::reopen:
+				spdlog::warn("Microphone: captured only digital silence for {}ms, re-opening the capture stream (attempt {})",
+				             silence,
+				             watchdog.reopen_count());
+				if (reopen_microphone())
+				{
+					watchdog.stream_reopened(now_ms(), mic_data_callbacks);
+					was_running = mic_running;
+				}
+				else
+				{
+					spdlog::error("Microphone: cannot re-open the capture stream, silence watchdog disabled");
+					watchdog.reopen_failed();
+				}
+				break;
+
+			case mic_silence_watchdog::action::give_up:
+				spdlog::error("Microphone: still capturing digital silence after {} re-opens, silence watchdog disabled "
+				              "(microphone muted, or capture permission revoked?)",
+				              watchdog.reopen_count());
+				break;
+		}
+	}
+}
+
+void wivrn::android::audio::start_mic_watchdog()
+{
+	mic_watchdog_thread = utils::named_thread("mic_watchdog", [this]() { mic_watchdog_main(); });
+}
+
+void wivrn::android::audio::stop_mic_watchdog()
+{
+	if (not mic_watchdog_thread.joinable())
+		return;
+
+	{
+		std::unique_lock lock(mic_watchdog_mutex);
+		mic_watchdog_stop = true;
+	}
+	mic_watchdog_cv.notify_all();
+	mic_watchdog_thread.join();
+}
+#endif
+
 void wivrn::android::audio::speaker_error_cb(AAudioStream * stream, void * userdata, aaudio_result_t error)
 {
 	auto self = (wivrn::android::audio *)userdata;
@@ -267,10 +442,21 @@ wivrn::android::audio::audio(const wivrn::to_headset::audio_stream_description &
 		build_speaker(builder, desc.speaker->sample_rate, desc.speaker->num_channels);
 
 	AAudioStreamBuilder_delete(builder);
+
+#if WIVRN_MIC_SILENCE_WATCHDOG
+	if (microphone)
+		start_mic_watchdog();
+#endif
 }
 
 wivrn::android::audio::~audio()
 {
+#if WIVRN_MIC_SILENCE_WATCHDOG
+	// Before exit(): the watchdog owns the microphone stream lifetime while it
+	// runs.
+	stop_mic_watchdog();
+#endif
+
 	exit();
 
 	for (auto stream: {speaker, microphone})

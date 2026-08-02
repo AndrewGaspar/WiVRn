@@ -19,11 +19,20 @@
 
 #pragma once
 
+#include "mic_silence_watchdog.h"
 #include "utils/ring_buffer.h"
 #include "wivrn_packets.h"
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <thread>
+
+// Mitigation for a Meta Horizon OS bug where an AAudio input stream can come up
+// permanently delivering digital zeros. Define to 0 to compile it out.
+#ifndef WIVRN_MIC_SILENCE_WATCHDOG
+#define WIVRN_MIC_SILENCE_WATCHDOG 1
+#endif
 
 struct AAudioStreamStruct;
 struct AAudioStreamBuilderStruct;
@@ -69,6 +78,32 @@ class audio
 	std::thread recreate_thread;
 
 	void exit();
+
+#if WIVRN_MIC_SILENCE_WATCHDOG
+	// Parameters the microphone stream was built with, to rebuild an identical
+	// one.
+	int32_t mic_sample_rate = 0;
+	int32_t mic_num_channels = 0;
+
+	// Written by the microphone data callback, read by the watchdog thread.
+	std::atomic<uint64_t> mic_data_callbacks = 0;
+	std::atomic<bool> mic_has_signal = false;
+	// Incremented every time a microphone stream is opened, so that the
+	// watchdog also watches streams re-created by the AAudio error callback.
+	std::atomic<uint64_t> mic_stream_generation = 0;
+
+	std::thread mic_watchdog_thread;
+	std::mutex mic_watchdog_mutex;
+	std::condition_variable mic_watchdog_cv;
+	bool mic_watchdog_stop = false;
+
+	void start_mic_watchdog();
+	void stop_mic_watchdog();
+	void mic_watchdog_main();
+	// Closes and re-opens the microphone stream, must not be called from an
+	// AAudio callback. Returns false if the stream could not be re-opened.
+	bool reopen_microphone();
+#endif
 
 public:
 	audio(const audio &) = delete;
