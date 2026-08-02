@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 
 // Mitigation for a Meta Horizon OS bug where an AAudio input stream can come up
@@ -84,6 +85,17 @@ class audio
 	// one.
 	int32_t mic_sample_rate = 0;
 	int32_t mic_num_channels = 0;
+	// Same for the speaker, which the tier 2/3 recovery actions rebuild too.
+	int32_t speaker_sample_rate = 0;
+	int32_t speaker_num_channels = 0;
+
+	// Input preset the next microphone stream must be built with, or -1 to use
+	// the one the user configured ("Unprocessed Microphone Audio"). The tier 3
+	// recovery action alternates it; a stream that captures audio clears it, so
+	// that any later rebuild starts from the user's setting again.
+	std::atomic<int32_t> mic_input_preset_override = -1;
+	// Input preset the current microphone stream was actually built with.
+	std::atomic<int32_t> mic_input_preset = -1;
 
 	// Written by the microphone data callback, read by the watchdog thread.
 	std::atomic<uint64_t> mic_data_callbacks = 0;
@@ -97,12 +109,29 @@ class audio
 	std::condition_variable mic_watchdog_cv;
 	bool mic_watchdog_stop = false;
 
+	// Where the watchdog publishes its state, so that a wedge can be diagnosed
+	// without catching the right moment in logcat. Empty if it could not be
+	// resolved.
+	std::string mic_state_file;
+
 	void start_mic_watchdog();
 	void stop_mic_watchdog();
 	void mic_watchdog_main();
-	// Closes and re-opens the microphone stream, must not be called from an
-	// AAudio callback. Returns false if the stream could not be re-opened.
+	// Tier 1: closes and re-opens the microphone stream, keeping the preset.
+	// Must not be called from an AAudio callback. Returns false if the stream
+	// could not be re-opened.
 	bool reopen_microphone();
+	// Tier 2/3: closes and rebuilds both the microphone and the speaker stream,
+	// in the constructor's order. This is the scope the "Unprocessed Microphone
+	// Audio" toggle really has, since applying it means leaving the stream
+	// (which destroys this object) and reconnecting.
+	bool rebuild_audio_pipeline();
+	// Resolves mic_state_file once, into the app's external files directory.
+	void init_mic_state_file();
+	void write_mic_state_file(const mic_silence_watchdog & watchdog,
+	                          int64_t now,
+	                          int64_t last_transition,
+	                          const char * last_transition_name);
 #endif
 
 public:
