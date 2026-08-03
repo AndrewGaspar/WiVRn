@@ -104,6 +104,22 @@ class wivrn_session : public xrt_system_devices
 	clock_offset_estimator offset_est;
 	std::atomic<XrDuration> tracking_latency; // production to reception time
 
+	// The headset runtime is allowed to move its STAGE reference space while we stream --
+	// a guardian redraw, a room re-scan, a space re-setup. Every pose the client sends is
+	// expressed in STAGE and every pose we send back is interpreted in STAGE, so an
+	// uncompensated change teleports the whole streamed world.
+	//
+	// stage_correction maps the client's CURRENT stage frame to the stage frame this
+	// session started in. It is applied on ingress by parking the WiVRn tracking origin
+	// (which every streamed device hangs off) at that pose, so head, controllers, hands
+	// and body trackers all move together, and undone on egress for the view poses the
+	// client reprojects with. stage_corrected is the fast path for the usual case of
+	// "the runtime never moved anything".
+	std::mutex stage_correction_mutex;
+	xrt_pose stage_correction = XRT_POSE_IDENTITY;
+	xrt_pose stage_correction_inv = XRT_POSE_IDENTITY;
+	std::atomic<bool> stage_corrected = false;
+
 	std::mutex csv_mutex;
 	std::ofstream feedback_csv;
 
@@ -152,6 +168,11 @@ public:
 		return hmd;
 	}
 
+	// Maps a pose in this session's stage frame to the client's current stage frame.
+	// Empty -- the overwhelmingly common case -- means the two are the same and nothing
+	// needs to be done. See stage_correction.
+	std::optional<xrt_pose> get_stage_correction_inverse();
+
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns, int64_t now);
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns);
 
@@ -173,6 +194,7 @@ public:
 	void operator()(from_headset::visibility_mask_changed &&);
 	void operator()(from_headset::session_state_changed &&);
 	void operator()(from_headset::user_presence_changed &&);
+	void operator()(from_headset::reference_space_changed &&);
 	void operator()(from_headset::refresh_rate_changed &&);
 	void operator()(from_headset::stream_tab_changed &&);
 	void operator()(from_headset::override_foveation_center &&);

@@ -24,6 +24,7 @@
 // Monado includes
 #include "driver/xrt_cast.h"
 #include "main/comp_frame.h"
+#include "math/m_api.h"
 #include "util/comp_render_helpers.h"
 #include "util/comp_vulkan.h"
 #include "util/u_debug.h"
@@ -379,6 +380,23 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		                        .layerCount = 2,
 		                },
 		        });
+	}
+
+	// The client submits the streamed image as a projection layer in ITS stage space and
+	// reprojects it against ITS head pose, but the application rendered in ours. Those are
+	// the same frame until the headset runtime moves STAGE, at which point wivrn_session
+	// parks the tracking origin at the session's original stage frame so that nothing the
+	// applications see moves. Undo that here, or the world would be displayed at the old
+	// numeric coordinates in the new frame -- i.e. it would teleport, which is exactly the
+	// bug we are fixing.
+	if (auto to_client_stage = session.get_stage_correction_inverse())
+	{
+		for (int view = 0; view < 2; ++view)
+		{
+			xrt_pose pose = xrt_cast(view_info.pose[view]);
+			math_pose_transform(&*to_client_stage, &pose, &pose);
+			view_info.pose[view] = xrt_cast(pose);
+		}
 	}
 
 	image_barriers.push_back(
