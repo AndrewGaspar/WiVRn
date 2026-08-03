@@ -39,14 +39,17 @@
 #include "wivrn_ipc.h"
 #include "wivrn_packets.h"
 #include "xr/to_string.h"
+#include "xrt_cast.h"
 
 #include "b_hand_tracker.h"
 #include "b_system.h"
+#include "math/m_api.h"
 #include "target_builder_helpers.h"
 #include "util/u_logging.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_session.h"
+#include "xrt/xrt_space.h"
 
 #include <algorithm>
 #include <chrono>
@@ -788,6 +791,102 @@ void wivrn_session::operator()(from_headset::user_presence_changed && event)
 
 	set_presence(event.present);
 	update_wear_state();
+}
+
+std::optional<xrt_pose> wivrn_session::get_stage_correction_inverse()
+{
+	// Fast path: the runtime never moved STAGE, which is what happens on virtually every
+	// session, so do not take a lock in the compositor's per-frame path for nothing.
+	if (not stage_corrected.load(std::memory_order_acquire))
+		return std::nullopt;
+
+	std::lock_guard lock(stage_correction_mutex);
+	return stage_correction_inv;
+}
+
+void wivrn_session::operator()(from_headset::reference_space_changed && event)
+{
+	// The client only streams poses in STAGE, so nothing else can shift the world under us.
+	// Log the rest anyway, it costs nothing and it is the sort of thing you want in a log
+	// when a user reports "everything moved".
+	if (event.space != XR_REFERENCE_SPACE_TYPE_STAGE)
+	{
+		U_LOG_I("headset reference space %s changed (pose %s), no action needed",
+		        xr::to_string(event.space),
+		        event.pose_valid ? "valid" : "invalid");
+		return;
+	}
+
+	auto offset = offset_est.get_offset();
+	const int64_t change_ns = offset ? offset.from_headset(event.change_time) : os_monotonic_get_ns();
+
+	if (not event.pose_valid)
+	{
+		// The runtime moved the space and refused to say by how much. There is no
+		// correction to compute; the streamed world has shifted by an unknown amount and
+		// will stay shifted. Say so loudly, and still tell the applications, so that
+		// content anchored in the room is at least known to be suspect rather than
+		// silently wrong.
+		U_LOG_W("headset STAGE reference space changed with an INVALID pose: the streamed world "
+		        "has shifted by an unknown amount and cannot be corrected");
+
+		xrt_session_event ev{
+		        .ref_change = {
+		                .event_type = XRT_SESSION_EVENT_REFERENCE_SPACE_CHANGE_PENDING,
+		                .ref_type = XRT_SPACE_REFERENCE_TYPE_STAGE,
+		                .timestamp_ns = change_ns,
+		                .pose_in_previous_space = XRT_POSE_IDENTITY,
+		                .pose_valid = false,
+		        },
+		};
+		auto result = xrt_session_event_sink_push(&xrt_system.broadcast, &ev);
+		if (result != XRT_SUCCESS)
+			U_LOG_W("failed to push the STAGE reference space change event");
+		return;
+	}
+
+	// delta maps the headset's NEW stage frame to its PREVIOUS one (OpenXR's
+	// poseInPreviousSpace: the new space origin expressed in the previous space). Every
+	// pose from now on arrives in the new frame, so composing on the right keeps
+	// stage_correction mapping "the client's current stage frame" -> "the stage frame this
+	// session started in":
+	//
+	//     C_new = C_old * delta
+	//
+	// math_pose_transform(a, b, out) computes out = a * b.
+	const xrt_pose delta = xrt_cast(event.pose_in_previous_space);
+
+	xrt_pose correction;
+	{
+		std::lock_guard lock(stage_correction_mutex);
+		math_pose_transform(&stage_correction, &delta, &stage_correction);
+		math_pose_invert(&stage_correction, &stage_correction_inv);
+		correction = stage_correction;
+		stage_corrected.store(true, std::memory_order_release);
+	}
+
+	// Park the WiVRn tracking origin at the session's original stage frame. Everything that
+	// streams a pose -- the HMD, both controllers with all five of their poses, the hand
+	// tracking joints, the generic/body trackers, the SolarXR devices -- hangs off this one
+	// origin, so they all move together and stay consistent with each other. The eye tracker
+	// deliberately does not: its gaze is VIEW-relative and has its own attachable origin.
+	//
+	// Note the member shadows xrt_device::tracking_origin, hence the cast.
+	if (XRT_SUCCESS != xrt_space_overseer_set_tracking_origin_offset(
+	                           space_overseer,
+	                           static_cast<xrt_device &>(hmd).tracking_origin,
+	                           &correction))
+		U_LOG_E("failed to apply the STAGE correction to the tracking origin");
+
+	U_LOG_I("headset STAGE reference space changed, accumulated correction now "
+	        "[%f %f %f] [%f %f %f %f]",
+	        correction.position.x,
+	        correction.position.y,
+	        correction.position.z,
+	        correction.orientation.x,
+	        correction.orientation.y,
+	        correction.orientation.z,
+	        correction.orientation.w);
 }
 
 void wivrn_session::set_presence(bool present)
