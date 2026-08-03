@@ -262,6 +262,10 @@ video_encoder_va::video_encoder_va(wivrn::vk_bundle & vk,
 	}
 	for (auto option: settings.options)
 	{
+		// Consumed below and turned into qmin, it is not an ffmpeg AVOption: forwarding
+		// it would leave it unclaimed in the dictionary and silently ignored.
+		if (option.first == "min-qp")
+			continue;
 		av_dict_set(&opts, option.first.c_str(), option.second.c_str(), 0);
 	}
 
@@ -278,6 +282,38 @@ video_encoder_va::video_encoder_va(wivrn::vk_bundle & vk,
 	encoder_ctx->color_primaries = AVCOL_PRI_BT709;
 	encoder_ctx->max_b_frames = 0;
 	encoder_ctx->bit_rate = settings.bitrate;
+
+	// The QP floor. libavcodec copies qmin and qmax straight into
+	// VAEncMiscParameterRateControl::min_qp / ::max_qp for every rate control mode
+	// except CQP (vaapi_encode.c), and the AVCodecContext defaults are qmin 2, qmax 31 —
+	// a floor of 2 is a floor in name only, which is exactly the runaway this closes.
+	// -1 is ffmpeg's "unset", and reaches the driver as min_qp 0, meaning no floor.
+	//
+	// Set before avcodec_open2 so that an explicit "qmin" in the options map, applied
+	// from the dictionary inside avcodec_open2, still wins over it.
+	const uint32_t min_qp = get_min_qp(settings);
+	encoder_ctx->qmin = min_qp ? int(min_qp) : -1;
+
+	if (min_qp)
+	{
+		// Filler data is what makes this a no-op: in CBR the AMD VCN firmware pads every
+		// undershoot back up to the target, and libavcodec never sets
+		// rc_flags.disable_bit_stuffing, so there is no way to turn it off from here.
+		// Measured on a Radeon 890M (mesa 26.1.5), 1856x1920 at 90 fps on static desktop
+		// content with a 49.4 Mbit/s target: in VBR the floor takes 11.14 Mbit/s down to
+		// 2.10, in CBR the output stays at 45.70 Mbit/s for every value of the floor
+		// while the frame sizes underneath it shrink.
+		//
+		// h265 and av1 leave rc_mode unset, so libavcodec picks VBR (bit_rate set,
+		// rc_max_rate unset) and the floor bites. h264 asks for CBR above, and is stuck.
+		if (settings.codec != video_codec::h264)
+			U_LOG_I("Encoder %d: minimum QP %u", stream_idx, min_qp);
+		else if (settings.options.contains("min-qp"))
+			U_LOG_W("Encoder %d: min-qp %u has no effect on h264, which uses CBR rate control and gets padded back up to the target with filler data", stream_idx, min_qp);
+		else
+			U_LOG_I("Encoder %d: minimum QP %u, ineffective on h264 (CBR filler data)", stream_idx, min_qp);
+	}
+
 	encoder_ctx->gop_size = std::numeric_limits<decltype(encoder_ctx->gop_size)>::max();
 	encoder_ctx->hw_frames_ctx = av_buffer_ref(vaapi_frame_ctx.get());
 

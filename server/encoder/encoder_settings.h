@@ -45,6 +45,22 @@ struct encoder_settings
 	std::optional<std::string> device;
 };
 
+// Lower bound on the quantization parameter, that is, an upper bound on quality, read
+// from the `min-qp` key of an encoder's `options` map.
+//
+// Rate control targets a bitrate with no quality ceiling of any kind, so the controller
+// has no reason to ever stop lowering the QP: on content that is already visually
+// lossless (a mostly static desktop) it keeps spending the whole budget for no visible
+// gain. A QP floor leaves the rate control mode, the VBV and therefore the entire
+// latency profile untouched, and merely allows the encoder to undershoot the target
+// once the picture is good enough.
+//
+// 0 disables the floor. Shared by every backend that can express one, so that the one
+// key means the same thing whichever encoder is in use.
+inline constexpr uint32_t default_min_qp = 18;
+
+uint32_t get_min_qp(const encoder_settings & settings);
+
 std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle &, wivrn_session &);
 
 void print_encoders(const std::array<wivrn::encoder_settings, 3> & encoders);

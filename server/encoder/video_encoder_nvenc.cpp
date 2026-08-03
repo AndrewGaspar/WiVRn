@@ -32,7 +32,6 @@ bool operator==(const GUID & l, const GUID & r)
 }
 
 #include <algorithm>
-#include <charconv>
 #include <stdexcept>
 
 #define NVENC_CHECK_NOENCODER(x)                                          \
@@ -129,33 +128,6 @@ static void check_profile_guid_supported(std::shared_ptr<video_encoder_nvenc_sha
 	{
 		throw std::runtime_error("nvenc: " + err_msg);
 	}
-}
-
-// Lower bound on the quantization parameter, that is, an upper bound on quality.
-//
-// Rate control is CBR with no quality ceiling of any kind, so the controller has no
-// reason to ever stop lowering the QP: on content that is already visually lossless
-// (a mostly static desktop) it keeps spending the whole budget for no visible gain.
-// A QP floor leaves the rate control mode, the VBV and therefore the entire latency
-// profile untouched, and merely allows the encoder to undershoot the target once the
-// picture is good enough.
-//
-// 0 disables the floor, restoring the previous behaviour.
-static constexpr uint32_t default_min_qp = 18;
-
-static uint32_t get_min_qp(const encoder_settings & settings)
-{
-	auto it = settings.options.find("min-qp");
-	if (it == settings.options.end())
-		return default_min_qp;
-
-	const auto & str = it->second;
-	uint32_t value;
-	auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), value);
-	if (ec != std::errc{} or ptr != str.data() + str.size() or value > 51)
-		throw std::runtime_error("nvenc: invalid min-qp value \"" + str + "\", expected an integer in [0, 51]");
-
-	return value;
 }
 
 NV_ENC_RC_PARAMS video_encoder_nvenc::get_rc_params(uint64_t bitrate, float framerate)

@@ -25,7 +25,9 @@
 #include "video_encoder.h"
 #include "wivrn_packets.h"
 
+#include <charconv>
 #include <magic_enum.hpp>
+#include <stdexcept>
 #include <string>
 #include <vulkan/vulkan.hpp>
 
@@ -41,6 +43,21 @@
 
 namespace wivrn
 {
+
+uint32_t get_min_qp(const encoder_settings & settings)
+{
+	auto it = settings.options.find("min-qp");
+	if (it == settings.options.end())
+		return default_min_qp;
+
+	const auto & str = it->second;
+	uint32_t value;
+	auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), value);
+	if (ec != std::errc{} or ptr != str.data() + str.size() or value > 51)
+		throw std::runtime_error("invalid min-qp value \"" + str + "\", expected an integer in [0, 51]");
+
+	return value;
+}
 
 static const double passthrough_bitrate_factor = 0.05;
 

@@ -89,16 +89,16 @@ Default value: unset
 
 Json object of additional encoder-specific options, the recognized keys depend on the encoder.
 
-For `vaapi`, the options are passed directly to ffmpeg `avcodec_open2`'s `option` parameter.
+For `vaapi`, `min-qp` is recognized and every other key is passed directly to ffmpeg `avcodec_open2`'s `option` parameter.
 
 For `nvenc`, the only recognized key is `min-qp`.
 
-#### `min-qp`, only for nvenc
+#### `min-qp`, for nvenc and vaapi
 Default value: `"18"`
 
 Lower bound on the quantization parameter, as a string holding an integer in `[0, 51]`, `"0"` disables the bound.
 
-Rate control is constant bitrate, so without a lower bound on the quantization parameter the encoder has no reason to ever stop lowering it: content that is already visually lossless still costs the full bitrate. Setting a bound lets the encoder undershoot the target once the picture is good enough, and leaves the rate control mode, the VBV and therefore latency untouched. Raise it to save more bandwidth on static content, lower it if fine detail (small text) looks soft.
+Rate control targets a bitrate, so without a lower bound on the quantization parameter the encoder has no reason to ever stop lowering it: content that is already visually lossless still costs the full bitrate. Setting a bound lets the encoder undershoot the target once the picture is good enough, and leaves the rate control mode, the VBV and therefore latency untouched. Raise it to save more bandwidth on static content, lower it if fine detail (small text) looks soft.
 
 ```json
 {
@@ -109,6 +109,8 @@ Rate control is constant bitrate, so without a lower bound on the quantization p
 	}
 }
 ```
+
+On `vaapi` it is applied as ffmpeg's `qmin`, which becomes `VAEncMiscParameterRateControl::min_qp`. It has no effect with `"codec": "h264"`: that path asks for constant bitrate rate control, in which the driver pads every undershoot back up to the target with filler data, and ffmpeg offers no way to disable that. `h265` and `av1` leave the mode to ffmpeg, which picks variable bitrate, where the bound works. Setting `qmin` directly in `options` still takes precedence over `min-qp`.
 
 ## `application`
 Default value: unset
