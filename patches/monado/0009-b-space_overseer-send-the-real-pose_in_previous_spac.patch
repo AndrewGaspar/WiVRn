@@ -1,0 +1,178 @@
+From 8ad8972a208ddc08c32c1a5eb7ea5bd993ef66c1 Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 3 Aug 2026 07:37:11 -0600
+Subject: [PATCH 9/9] b/space_overseer: send the real pose_in_previous_space on
+ recenter
+
+recenter_local_spaces() and set_reference_space_offset() both compute the
+exact new offset of the reference spaces they move, and then throw that
+information away: the pushed XRT_SESSION_EVENT_REFERENCE_SPACE_CHANGE_PENDING
+carries pose_valid = false and an identity pose_in_previous_space. It reaches
+applications as XrEventDataReferenceSpaceChangePending with poseValid = false
+(st/oxr passes the xrt_pose through verbatim, oxr_session.c
+emit_reference_space_change_pending() -> oxr_event.c), so a spec-following
+application cannot do anything but leave its content at the old coordinates -
+which makes that content teleport relative to the room whenever the user
+recenters. The information to do better was right there.
+
+Derivation. A recenterable reference space is an offset space, whose stored
+offset is the pose of the space in its parent, and local, local_floor and
+stage are all direct children of root, so changing one offset moves nothing
+else in that space's chain. With O_old and O_new the offsets before and after,
+a point p that does not physically move satisfies
+
+    p_parent = O_old * p_old = O_new * p_new
+ => p_old    = (O_old^-1 * O_new) * p_new
+
+The left factor maps new-space coordinates into old-space coordinates, i.e. it
+is the pose of the new space's origin expressed in the previous space, which is
+exactly what OpenXR defines poseInPreviousSpace to be:
+
+    poseInPreviousSpace = O_old^-1 * O_new
+
+local and local_floor do not move by the same delta (local_floor keeps its own
+y in recenter, and only tracks y from stage offsets), so each event carries the
+delta for its own space rather than one shared pose.
+---
+ src/xrt/base/b_space_overseer.c | 69 +++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/src/xrt/base/b_space_overseer.c b/src/xrt/base/b_space_overseer.c
+index 99509a2e0..d5608aff3 100644
+--- a/src/xrt/base/b_space_overseer.c
++++ b/src/xrt/base/b_space_overseer.c
+@@ -790,6 +790,37 @@ ref_space_dec(struct xrt_space_overseer *xso, enum xrt_reference_space_type type
+ 	return XRT_SUCCESS;
+ }
+ 
++/*!
++ * Compute what OpenXR's @p XrEventDataReferenceSpaceChangePending calls
++ * @p poseInPreviousSpace: the origin of the *new* reference space expressed in
++ * the coordinates of the *previous* (old) reference space.
++ *
++ * A recenterable reference space here is an offset space, so its stored offset
++ * is the pose of the space in its parent, and local, local_floor and stage are
++ * all direct children of root - changing one space's offset moves nothing else
++ * in its chain. So with @p old_offset = O_old and @p new_offset = O_new, a
++ * point p that does not physically move satisfies
++ *
++ *     p_parent = O_old * p_old = O_new * p_new
++ *  => p_old    = (O_old^-1 * O_new) * p_new
++ *
++ * The left factor maps new-space coordinates to old-space coordinates, which is
++ * by definition the pose of the new space's origin in the old space, hence
++ *
++ *     poseInPreviousSpace = O_old^-1 * O_new
++ *
++ * @p math_pose_transform(a, b, out) computes out = a * b.
++ */
++static void
++calc_pose_in_previous_space(const struct xrt_pose *old_offset,
++                            const struct xrt_pose *new_offset,
++                            struct xrt_pose *out_pose)
++{
++	struct xrt_pose old_inv;
++	math_pose_invert(old_offset, &old_inv);
++	math_pose_transform(&old_inv, new_offset, out_pose);
++}
++
+ static xrt_result_t
+ recenter_local_spaces(struct xrt_space_overseer *xso)
+ {
+@@ -854,6 +885,10 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
+ 	get_offset_or_ident_read_locked(ulocal, &local_offset);
+ 	get_offset_or_ident_read_locked(ulocal_floor, &local_floor_offset);
+ 
++	// Keep the old offsets around, we hand the exact delta to the apps below.
++	const struct xrt_pose local_offset_old = local_offset;
++	const struct xrt_pose local_floor_offset_old = local_floor_offset;
++
+ 	// Take the "flat" rotations and apply to both.
+ 	local_offset.orientation = rel.pose.orientation;
+ 	local_floor_offset.orientation = rel.pose.orientation;
+@@ -868,17 +903,30 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
+ 	update_offset_write_locked(ulocal, &local_offset);
+ 	update_offset_write_locked(ulocal_floor, &local_floor_offset);
+ 
++	/*
++	 * We know exactly how much each space moved, so tell the applications:
++	 * without this every app that has content placed in local/local_floor
++	 * has to guess, and the spec-correct guess is "leave it alone", which
++	 * makes the content teleport relative to the room on a recenter.
++	 *
++	 * The two spaces do not necessarily move by the same delta (local_floor
++	 * keeps its own y), so each event carries the delta for its own space.
++	 */
++	struct xrt_pose local_delta, local_floor_delta;
++	calc_pose_in_previous_space(&local_offset_old, &local_offset, &local_delta);
++	calc_pose_in_previous_space(&local_floor_offset_old, &local_floor_offset, &local_floor_delta);
++
+ 	// Push the events.
+ 	union xrt_session_event xse = XRT_STRUCT_INIT;
+ 
+ 	// Basics
+ 	xse.ref_change.event_type = XRT_SESSION_EVENT_REFERENCE_SPACE_CHANGE_PENDING;
+-	xse.ref_change.pose_valid = false;
+-	xse.ref_change.pose_in_previous_space = (struct xrt_pose)XRT_POSE_IDENTITY;
++	xse.ref_change.pose_valid = true;
+ 	xse.ref_change.timestamp_ns = os_monotonic_get_ns();
+ 
+ 	// Event for local space.
+ 	xse.ref_change.ref_type = XRT_SPACE_REFERENCE_TYPE_LOCAL;
++	xse.ref_change.pose_in_previous_space = local_delta;
+ 	xret = xrt_session_event_sink_push(uso->broadcast, &xse);
+ 	if (xret != XRT_SUCCESS) {
+ 		U_LOG_E("Failed to push event for LOCAL!");
+@@ -886,6 +934,7 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
+ 
+ 	// Event for local floor space.
+ 	xse.ref_change.ref_type = XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR;
++	xse.ref_change.pose_in_previous_space = local_floor_delta;
+ 	xret = xrt_session_event_sink_push(uso->broadcast, &xse);
+ 	if (xret != XRT_SUCCESS) {
+ 		U_LOG_E("Failed to push event LOCAL_FLOOR!");
+@@ -1055,6 +1104,11 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
+ 	struct xrt_pose floor;
+ 	get_offset_or_ident_read_locked(ufloor, &floor);
+ 
++	// Keep the old offsets around, we hand the exact delta to the apps below.
++	struct xrt_pose old_offset;
++	get_offset_or_ident_read_locked(us, &old_offset);
++	const struct xrt_pose floor_old = floor;
++
+ 	if (type == XRT_SPACE_REFERENCE_TYPE_STAGE) {
+ 		floor.position.y = offset->position.y;
+ 	} else if (type == XRT_SPACE_REFERENCE_TYPE_LOCAL) {
+@@ -1066,13 +1120,19 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
+ 	update_offset_write_locked(us, offset);
+ 	update_offset_write_locked(ufloor, &floor);
+ 
++	// The exact deltas, see calc_pose_in_previous_space. The changed space and
++	// local_floor generally move by different amounts, so compute both.
++	struct xrt_pose delta, floor_delta;
++	calc_pose_in_previous_space(&old_offset, offset, &delta);
++	calc_pose_in_previous_space(&floor_old, &floor, &floor_delta);
++
+ 	// Push the events.
+ 	union xrt_session_event xse = XRT_STRUCT_INIT;
+ 
+ 	// Basics
+ 	xse.ref_change.event_type = XRT_SESSION_EVENT_REFERENCE_SPACE_CHANGE_PENDING;
+-	xse.ref_change.pose_valid = false;
+-	xse.ref_change.pose_in_previous_space = (struct xrt_pose)XRT_POSE_IDENTITY;
++	xse.ref_change.pose_valid = true;
++	xse.ref_change.pose_in_previous_space = delta;
+ 	xse.ref_change.timestamp_ns = os_monotonic_get_ns();
+ 
+ 	if (type == XRT_SPACE_REFERENCE_TYPE_STAGE) {
+@@ -1093,6 +1153,7 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
+ 	}
+ 
+ 	xse.ref_change.ref_type = XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR;
++	xse.ref_change.pose_in_previous_space = floor_delta;
+ 	xret = xrt_session_event_sink_push(uso->broadcast, &xse);
+ 	if (xret != XRT_SUCCESS) {
+ 		U_LOG_E("Failed to push event LOCAL_FLOOR!");
+-- 
+2.55.0
+
