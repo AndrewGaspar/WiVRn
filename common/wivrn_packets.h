@@ -527,6 +527,23 @@ struct user_presence_changed
 	bool present;
 };
 
+// The headset runtime moved one of its reference spaces
+// (XrEventDataReferenceSpaceChangePending). Only STAGE actually matters -- that
+// is the space every streamed pose is expressed in -- but the space is carried
+// explicitly so the server can log and reason about the others.
+//
+// pose_in_previous_space is the OpenXR pose of the NEW space origin expressed in
+// the PREVIOUS space's coordinates, valid at change_time. It is meaningless
+// unless pose_valid is set: a runtime is allowed to say "it moved" without
+// saying by how much.
+struct reference_space_changed
+{
+	XrReferenceSpaceType space;
+	XrTime change_time;
+	bool pose_valid;
+	XrPosef pose_in_previous_space;
+};
+
 struct stream_tab_changed
 {
 	stream_tab tab;
@@ -592,7 +609,8 @@ using packets = std::variant<
         get_running_applications,
         set_active_application,
         hid::input,
-        stop_application>;
+        stop_application,
+        reference_space_changed>;
 } // namespace from_headset
 
 namespace to_headset
