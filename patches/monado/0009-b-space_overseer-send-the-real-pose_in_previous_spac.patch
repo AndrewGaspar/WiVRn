@@ -1,7 +1,7 @@
 From 8ad8972a208ddc08c32c1a5eb7ea5bd993ef66c1 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 3 Aug 2026 07:37:11 -0600
-Subject: [PATCH 9/10] b/space_overseer: send the real pose_in_previous_space on
+Subject: [PATCH 9/9] b/space_overseer: send the real pose_in_previous_space on
  recenter
 
 recenter_local_spaces() and set_reference_space_offset() both compute the
