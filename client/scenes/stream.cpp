@@ -1297,9 +1297,37 @@ void scenes::stream::on_xr_event(const xr::event & event)
 	switch (event.header.type)
 	{
 		case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-			if (event.space_changed_pending.referenceSpaceType == XrReferenceSpaceType::XR_REFERENCE_SPACE_TYPE_LOCAL)
+		{
+			const auto & changed = event.space_changed_pending;
+			if (changed.referenceSpaceType == XrReferenceSpaceType::XR_REFERENCE_SPACE_TYPE_LOCAL)
 				recenter_requested = true;
+
+			// Every pose we stream is expressed in STAGE (see application.cpp,
+			// spaces::world). If the runtime moves STAGE out from under us -- a
+			// guardian redraw, a room re-scan, a space re-setup -- then every
+			// subsequent pose is in a silently different frame and the whole
+			// streamed world jumps. Tell the server so it can undo it.
+			if (changed.referenceSpaceType == XrReferenceSpaceType::XR_REFERENCE_SPACE_TYPE_STAGE)
+			{
+				if (changed.poseValid)
+					spdlog::info("STAGE reference space changed at {}, new origin in old space: [{}, {}, {}]",
+					             changed.changeTime,
+					             changed.poseInPreviousSpace.position.x,
+					             changed.poseInPreviousSpace.position.y,
+					             changed.poseInPreviousSpace.position.z);
+				else
+					spdlog::warn("STAGE reference space changed at {} with an INVALID pose: the streamed world will shift and cannot be corrected",
+					             changed.changeTime);
+
+				network_session->send_control(from_headset::reference_space_changed{
+				        .space = changed.referenceSpaceType,
+				        .change_time = changed.changeTime,
+				        .pose_valid = changed.poseValid == XR_TRUE,
+				        .pose_in_previous_space = changed.poseInPreviousSpace,
+				});
+			}
 			break;
+		}
 		case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB:
 			network_session->send_control(from_headset::refresh_rate_changed{
 			        .from = event.refresh_rate_changed.fromDisplayRefreshRate,
