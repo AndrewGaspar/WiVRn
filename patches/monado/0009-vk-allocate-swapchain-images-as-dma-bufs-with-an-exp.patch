@@ -1,0 +1,882 @@
+From 5898f37b4bdfed2156b3ef2679341f856b2f36e4 Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 10 Aug 2026 15:47:54 -0600
+Subject: [PATCH 09/11] vk: allocate swapchain images as dma-bufs with an
+ explicit modifier when the client is on another GPU
+
+Monado's server allocates every swapchain image and hands the client a file
+descriptor for it, and it does so with VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD
+and VK_IMAGE_TILING_OPTIMAL. Both of those are, by the Vulkan specification's
+own external-handle compatibility table, importable only on a device whose
+deviceUUID and driverUUID match the exporter's. So the images a client on a
+second GPU is handed today cannot legally be imported at all, and in practice
+fail late and obscurely inside vkAllocateMemory rather than at the point the
+wrong thing was asked for.
+
+XRT_COMPOSITOR_FORCE_CLIENT_GPU_INDEX has advertised a separate client GPU
+since 2020, and its commit message names the intended mechanism -- "if
+compositor and client run on different GPUs, the swapchains use linear tiling
+instead of optimal tiling" -- but that mechanism was never written. This is the
+allocation half of it, using the DRM format modifier machinery that did not
+exist in 2020.
+
+xrt_swapchain_create_info gains a cross_device flag. When it is set, and only
+then, vk_image_allocator creates the image with
+VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT restricted to a single modifier list
+holding DRM_FORMAT_MOD_LINEAR, allocates it exportable as DMA_BUF instead of
+OPAQUE_FD, and exports it as DMA_BUF. LINEAR is not a guess: it is the entire
+modifier intersection between the NVIDIA proprietary driver and RADV, in both
+directions, for every swapchain format tested.
+
+The modifier the driver actually chose and the layout of each of its memory
+planes are read back with vkGetImageDrmFormatModifierPropertiesEXT and
+vkGetImageSubresourceLayout and stored on struct vk_image, then copied into
+struct xrt_image_native so they can travel to whoever imports the fd. A
+plane_count of zero -- what every same-device allocation produces, and what a
+zero-initialised struct holds -- means "no explicit layout, import it the old
+way", so nothing that does not opt in can observe a difference.
+
+The flag is set by the Vulkan client compositor, which now establishes device
+identity up front by comparing its own VkPhysicalDeviceIDProperties::deviceUUID
+against the compositor's, passed down from the system compositor info. Nothing
+in-tree can yet hand a client a device that differs from the compositor's, so
+XRT_COMPOSITOR_FORCE_CROSS_DEVICE forces the answer for bring-up; it is a
+temporary test lever and is expected to be replaced by a real per-client device
+policy on the compositor side.
+
+vk_init_from_given gains a dma_buf_modifier_enabled argument, because a bundle
+built that way has no other way to know: as its own comment says, Vulkan does
+not let us read back which extensions were enabled, and the flags for
+VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier would
+otherwise stay false forever on exactly the bundles that need them -- both the
+client compositor's and, in a downstream compositor such as WiVRn's, the
+server's. Without it the cross-device path could never engage at all. It
+follows the shape of the external fence, semaphore and format-list flags
+alongside it.
+
+Cross-device allocation fails loudly with VK_ERROR_FEATURE_NOT_PRESENT when the
+device lacks those two extensions rather than silently producing an image the
+client cannot import.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/auxiliary/vk/vk_bundle_init.c         |  12 ++
+ src/xrt/auxiliary/vk/vk_helpers.c             |  24 ++-
+ src/xrt/auxiliary/vk/vk_helpers.h             |   5 +
+ src/xrt/auxiliary/vk/vk_image_allocator.c     | 190 +++++++++++++++++-
+ src/xrt/auxiliary/vk/vk_image_allocator.h     |  13 ++
+ src/xrt/compositor/client/comp_vk_client.c    |  69 +++++++
+ src/xrt/compositor/client/comp_vk_client.h    |  11 +
+ src/xrt/compositor/client/comp_vk_glue.c      |   4 +
+ src/xrt/compositor/util/comp_swapchain.c      |  16 ++
+ src/xrt/include/xrt/xrt_compositor.h          |  64 ++++++
+ src/xrt/include/xrt/xrt_gfx_vk.h              |   2 +
+ src/xrt/include/xrt/xrt_limits.h              |   7 +
+ .../state_trackers/oxr/oxr_session_gfx_vk.c   |  16 ++
+ 13 files changed, 423 insertions(+), 10 deletions(-)
+
+diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
+index 4d2d9b184..a9ccbd528 100644
+--- a/src/xrt/auxiliary/vk/vk_bundle_init.c
++++ b/src/xrt/auxiliary/vk/vk_bundle_init.c
+@@ -1179,6 +1179,7 @@ vk_init_from_given(struct vk_bundle *vk,
+                    bool external_semaphore_fd_enabled,
+                    bool timeline_semaphore_enabled,
+                    bool image_format_list_enabled,
++                   bool dma_buf_modifier_enabled,
+                    bool debug_utils_enabled,
+                    enum u_logging_level log_level)
+ {
+@@ -1224,6 +1225,17 @@ vk_init_from_given(struct vk_bundle *vk,
+ 		vk->has_KHR_image_format_list = image_format_list_enabled;
+ 	}
+ 
++	/*
++	 * Vulkan does not let us read what extensions was enabled. These two go
++	 * together: they are what a swapchain image has to be allocated and
++	 * imported with when the compositor and the client are on different
++	 * devices, and neither is any use without the other.
++	 */
++	if (dma_buf_modifier_enabled) {
++		vk->has_EXT_external_memory_dma_buf = true;
++		vk->has_EXT_image_drm_format_modifier = true;
++	}
++
+ #ifdef VK_KHR_timeline_semaphore
+ 	/*
+ 	 * Has the timeline semaphore extension and feature been enabled?
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.c b/src/xrt/auxiliary/vk/vk_helpers.c
+index 40d8265a0..f11db377f 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.c
++++ b/src/xrt/auxiliary/vk/vk_helpers.c
+@@ -1298,13 +1298,16 @@ vk_create_image_from_native(struct vk_bundle *vk,
+ #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+ 
+ static VkResult
+-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
++get_device_memory_handle(struct vk_bundle *vk,
++                         VkDeviceMemory device_memory,
++                         VkExternalMemoryHandleTypeFlagBits handle_type,
++                         xrt_graphics_buffer_handle_t *out_handle)
+ {
+ 	// vkGetMemoryFdKHR parameter
+ 	VkMemoryGetFdInfoKHR fd_info = {
+ 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+ 	    .memory = device_memory,
+-	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
++	    .handleType = handle_type,
+ 	};
+ 
+ 	int fd;
+@@ -1323,8 +1326,13 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
+ #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
+ 
+ static VkResult
+-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
++get_device_memory_handle(struct vk_bundle *vk,
++                         VkDeviceMemory device_memory,
++                         VkExternalMemoryHandleTypeFlagBits handle_type,
++                         xrt_graphics_buffer_handle_t *out_handle)
+ {
++	(void)handle_type;
++
+ 	// vkGetMemoryAndroidHardwareBufferANDROID parameter
+ 	VkMemoryGetAndroidHardwareBufferInfoANDROID ahb_info = {
+ 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+@@ -1346,14 +1354,17 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
+ #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
+ 
+ static VkResult
+-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
++get_device_memory_handle(struct vk_bundle *vk,
++                         VkDeviceMemory device_memory,
++                         VkExternalMemoryHandleTypeFlagBits handle_type,
++                         xrt_graphics_buffer_handle_t *out_handle)
+ {
+ 	// vkGetMemoryWin32HandleKHR parameter
+ 	VkMemoryGetWin32HandleInfoKHR win32_info = {
+ 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+ 	    .pNext = NULL,
+ 	    .memory = device_memory,
+-	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
++	    .handleType = handle_type,
+ 	};
+ 
+ 	HANDLE handle = NULL;
+@@ -1373,9 +1384,10 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
+ XRT_CHECK_RESULT VkResult
+ vk_get_native_handle_from_device_memory(struct vk_bundle *vk,
+                                         VkDeviceMemory device_memory,
++                                        VkExternalMemoryHandleTypeFlagBits handle_type,
+                                         xrt_graphics_buffer_handle_t *out_handle)
+ {
+-	return get_device_memory_handle(vk, device_memory, out_handle);
++	return get_device_memory_handle(vk, device_memory, handle_type, out_handle);
+ }
+ 
+ VkResult
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index 3a11707fa..c6ccfcde7 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -942,6 +942,7 @@ vk_init_from_given(struct vk_bundle *vk,
+                    bool external_semaphore_fd_enabled,
+                    bool timeline_semaphore_enabled,
+                    bool image_format_list_enabled,
++                   bool dma_buf_modifier_enabled,
+                    bool debug_utils_enabled,
+                    enum u_logging_level log_level);
+ 
+@@ -1035,6 +1036,9 @@ vk_create_image_from_native(struct vk_bundle *vk,
+  *
+  * @param vk Vulkan bundle
+  * @param device_memory The memory to get the handle of
++ * @param handle_type Which external handle type to export as; must be one the
++ *                    memory was allocated exportable for. On Linux either
++ *                    OPAQUE_FD (same device only) or DMA_BUF.
+  * @param[out] out_handle A pointer to the handle to populate
+  *
+  * @ingroup aux_vk
+@@ -1042,6 +1046,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
+ XRT_CHECK_RESULT VkResult
+ vk_get_native_handle_from_device_memory(struct vk_bundle *vk,
+                                         VkDeviceMemory device_memory,
++                                        VkExternalMemoryHandleTypeFlagBits handle_type,
+                                         xrt_graphics_buffer_handle_t *out_handle);
+ 
+ /*!
+diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.c b/src/xrt/auxiliary/vk/vk_image_allocator.c
+index de2d52bc4..1c144a055 100644
+--- a/src/xrt/auxiliary/vk/vk_image_allocator.c
++++ b/src/xrt/auxiliary/vk/vk_image_allocator.c
+@@ -53,19 +53,146 @@ struct format_list_helper
+  */
+ 
+ static VkExternalMemoryHandleTypeFlags
+-get_image_memory_handle_type(void)
++get_image_memory_handle_type(const struct xrt_swapchain_create_info *info)
+ {
+ #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
+ 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+ #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
+ 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
+ #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
++	/*
++	 * OPAQUE_FD memory is only importable on a device whose deviceUUID and
++	 * driverUUID match the exporter's, so a client on another device needs
++	 * the one handle type the spec places no such restriction on.
++	 */
++	if (info != NULL && info->cross_device) {
++		return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++	}
+ 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
+ #else
+ #error "need port"
+ #endif
+ }
+ 
++/*!
++ * DRM_FORMAT_MOD_LINEAR, spelled out so this file needs no libdrm header.
++ *
++ * The only modifier every driver pair on a heterogeneous machine has been
++ * observed to share; see the cross-vendor modifier intersection measured for
++ * this work.
++ */
++#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR 0ULL
++
++/*!
++ * Can this bundle actually allocate the cross-device images @p info asks for?
++ */
++static bool
++is_cross_device(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info)
++{
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
++	return info->cross_device && vk->has_EXT_external_memory_dma_buf && vk->has_EXT_image_drm_format_modifier;
++#else
++	(void)vk;
++	(void)info;
++	return false;
++#endif
++}
++
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
++/*!
++ * How many memory planes a given DRM format modifier uses for this format.
++ *
++ * Needed because vkGetImageDrmFormatModifierPropertiesEXT reports which
++ * modifier the driver picked but not how many planes it implies.
++ */
++static bool
++get_modifier_plane_count(struct vk_bundle *vk, VkFormat format, uint64_t modifier, uint32_t *out_plane_count)
++{
++	VkDrmFormatModifierPropertiesListEXT list = {
++	    .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++	};
++	VkFormatProperties2 props = {
++	    .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++	    .pNext = &list,
++	};
++
++	vk->vkGetPhysicalDeviceFormatProperties2(vk->physical_device, format, &props);
++	if (list.drmFormatModifierCount == 0) {
++		return false;
++	}
++
++	VkDrmFormatModifierPropertiesEXT *mods =
++	    U_TYPED_ARRAY_CALLOC(VkDrmFormatModifierPropertiesEXT, list.drmFormatModifierCount);
++	if (mods == NULL) {
++		return false;
++	}
++
++	list.pDrmFormatModifierProperties = mods;
++	vk->vkGetPhysicalDeviceFormatProperties2(vk->physical_device, format, &props);
++
++	bool found = false;
++	for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
++		if (mods[i].drmFormatModifier != modifier) {
++			continue;
++		}
++		*out_plane_count = mods[i].drmFormatModifierPlaneCount;
++		found = true;
++		break;
++	}
++
++	free(mods);
++
++	return found;
++}
++
++/*!
++ * Read back the modifier and the per plane layout of a just created and bound
++ * modifier image, so an importer on another device can reproduce the layout.
++ */
++static VkResult
++fill_in_modifier_layout(struct vk_bundle *vk, VkFormat format, struct vk_image *image)
++{
++	VkImageDrmFormatModifierPropertiesEXT mod_props = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++	};
++
++	VkResult ret = vk->vkGetImageDrmFormatModifierPropertiesEXT(vk->device, image->handle, &mod_props);
++	VK_CHK_AND_RET(ret, "vkGetImageDrmFormatModifierPropertiesEXT");
++
++	uint32_t plane_count = 0;
++	if (!get_modifier_plane_count(vk, format, mod_props.drmFormatModifier, &plane_count)) {
++		VK_ERROR(vk, "Driver returned modifier 0x%" PRIx64 " that it does not itself list for format %s",
++		         mod_props.drmFormatModifier, vk_format_string(format));
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
++
++	if (plane_count == 0 || plane_count > XRT_MAX_IMAGE_PLANES) {
++		VK_ERROR(vk, "Modifier 0x%" PRIx64 " has an unusable plane count %u", mod_props.drmFormatModifier,
++		         plane_count);
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
++
++	static const VkImageAspectFlagBits plane_aspects[XRT_MAX_IMAGE_PLANES] = {
++	    VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++	    VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
++	    VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
++	    VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT,
++	};
++
++	for (uint32_t i = 0; i < plane_count; i++) {
++		VkImageSubresource subresource = {
++		    .aspectMask = plane_aspects[i],
++		};
++		vk->vkGetImageSubresourceLayout(vk->device, image->handle, &subresource, &image->plane_layouts[i]);
++	}
++
++	image->drm_format_modifier = mod_props.drmFormatModifier;
++	image->plane_count = plane_count;
++
++	return VK_SUCCESS;
++}
++#endif
++
+ static void
+ add_format_non_dup(struct format_list_helper *flh, VkFormat format)
+ {
+@@ -83,9 +210,14 @@ add_format_non_dup(struct format_list_helper *flh, VkFormat format)
+ 	flh->formats[flh->format_count++] = format;
+ }
+ 
++static void
++destroy_image(struct vk_bundle *vk, struct vk_image *image);
++
+ static VkResult
+ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, struct vk_image *out_image)
+ {
++	U_ZERO(out_image);
++
+ 	// This is the format we allocate the image in, can be changed further down.
+ 	VkFormat image_format = (VkFormat)info->format;
+ 	VkImageCreateFlags image_create_flags = 0;
+@@ -99,6 +231,19 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 		return VK_ERROR_FEATURE_NOT_PRESENT;
+ 	}
+ 
++	/*
++	 * A cross-device image has to be a dma-buf with an explicit DRM format
++	 * modifier; there is no graceful degradation here, because an image
++	 * allocated the ordinary way simply cannot be imported by the other
++	 * device and would fail later and much less legibly.
++	 */
++	const bool cross_device = is_cross_device(vk, info);
++	if (info->cross_device && !cross_device) {
++		U_LOG_E("create_image: cross device images need %s and %s",
++		        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
++		return VK_ERROR_FEATURE_NOT_PRESENT;
++	}
++
+ 	// Set the image create mutable flag if usage mutable is given.
+ 	bool has_mutable_usage = (info->bits & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0;
+ 	if (has_mutable_usage) {
+@@ -159,7 +304,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	 * Create the image.
+ 	 */
+ 
+-	VkExternalMemoryHandleTypeFlags memory_handle_type = get_image_memory_handle_type();
++	VkExternalMemoryHandleTypeFlags memory_handle_type = get_image_memory_handle_type(info);
+ 
+ 	VkExternalMemoryImageCreateInfoKHR external_memory_image_create_info = {
+ 	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_KHR,
+@@ -223,6 +368,16 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	}
+ #endif
+ 
++	/*
++	 * VUID-VkImageCreateInfo-tiling-02353: a mutable format modifier image
++	 * must carry a non-empty view format list. An app is allowed to ask for
++	 * mutable formats without naming any, so seed the list with the image's
++	 * own format rather than failing the swapchain.
++	 */
++	if (cross_device && has_mutable_usage && flh.format_count == 0) {
++		add_format_non_dup(&flh, image_format);
++	}
++
+ #ifdef VK_KHR_image_format_list
+ 	VkImageFormatListCreateInfoKHR image_format_list_create_info = {
+ 	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
+@@ -239,6 +394,19 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	}
+ #endif
+ 
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
++	const uint64_t linear_modifier = VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR;
++	VkImageDrmFormatModifierListCreateInfoEXT modifier_list_create_info = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++	    .drmFormatModifierCount = 1,
++	    .pDrmFormatModifiers = &linear_modifier,
++	};
++
++	if (cross_device) {
++		CHAIN(modifier_list_create_info);
++	}
++#endif
++
+ 	if (info->face_count == 6) {
+ 		image_create_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+ 	}
+@@ -253,7 +421,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	    .mipLevels = info->mip_count,
+ 	    .arrayLayers = info->array_size * info->face_count,
+ 	    .samples = VK_SAMPLE_COUNT_1_BIT,
+-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
++	    .tiling = cross_device ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
+ 	    .usage = image_usage,
+ 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+ 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+@@ -364,6 +532,16 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	out_image->size = memory_requirements.memoryRequirements.size;
+ 	out_image->use_dedicated_allocation = use_dedicated_allocation;
+ 
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
++	if (cross_device) {
++		ret = fill_in_modifier_layout(vk, image_format, out_image);
++		if (ret != VK_SUCCESS) {
++			destroy_image(vk, out_image);
++			return ret;
++		}
++	}
++#endif
++
+ 	return ret;
+ }
+ 
+@@ -530,7 +708,11 @@ vk_ic_get_handles(struct vk_bundle *vk,
+ 
+ 	size_t i = 0;
+ 	for (; i < vkic->image_count && i < max_handles; i++) {
+-		ret = vk_get_native_handle_from_device_memory(vk, vkic->images[i].memory, &out_handles[i]);
++		ret = vk_get_native_handle_from_device_memory( //
++		    vk,                                       //
++		    vkic->images[i].memory,                   //
++		    get_image_memory_handle_type(&vkic->info), //
++		    &out_handles[i]);                         //
+ 		VK_CHK_ONLY_PRINT(ret, "vk_get_native_handle_from_device_memory");
+ 		if (ret != VK_SUCCESS) {
+ 			break;
+diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.h b/src/xrt/auxiliary/vk/vk_image_allocator.h
+index 9beac50da..f155d15c3 100644
+--- a/src/xrt/auxiliary/vk/vk_image_allocator.h
++++ b/src/xrt/auxiliary/vk/vk_image_allocator.h
+@@ -30,6 +30,19 @@ struct vk_image
+ 	VkDeviceMemory memory;
+ 	VkDeviceSize size;
+ 	bool use_dedicated_allocation;
++
++	/*!
++	 * DRM format modifier the image was created with, only valid when
++	 * @ref plane_count is non-zero — that is, when the image was allocated
++	 * for cross-device use with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT.
++	 */
++	uint64_t drm_format_modifier;
++
++	//! Number of valid entries in @ref plane_layouts, zero when not a modifier image.
++	uint32_t plane_count;
++
++	//! Per memory plane layout, as queried from the created image.
++	VkSubresourceLayout plane_layouts[XRT_MAX_IMAGE_PLANES];
+ };
+ 
+ struct vk_image_collection
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index 45192a68f..6d013f542 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -19,6 +19,19 @@
+ // Prefixed with OXR since the only user right now is the OpenXR state tracker.
+ DEBUG_GET_ONCE_LOG_OPTION(vulkan_log, "OXR_VULKAN_LOG", U_LOGGING_INFO)
+ 
++/*!
++ * TEMPORARY, to be removed once the compositor can hand out a client device
++ * that differs from its own (WP-XG5 splits the two UUIDs in WiVRn). Until then
++ * nothing ever produces a genuine device mismatch, so there is no way to reach
++ * the cross-device code paths on purpose. Setting this pretends the client is
++ * on a foreign device even when it is not: the swapchains become dma-bufs with
++ * an explicit LINEAR modifier and the OPAQUE_FD timeline semaphore is skipped.
++ *
++ * It is a test lever, not a feature: on a same-device setup it only makes
++ * things slower.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(force_cross_device, "XRT_COMPOSITOR_FORCE_CROSS_DEVICE", false)
++
+ /*!
+  * Down-cast helper.
+  *
+@@ -671,6 +684,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	struct xrt_swapchain_create_info xinfo = *info;
+ 	xinfo.bits |= xsccp.extra_bits;
+ 
++	/*
++	 * Tell the allocator, which lives on the compositor's device, that
++	 * these images have to be importable by ours.
++	 */
++	xinfo.cross_device = c->cross_device;
++
+ 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
+ 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
+ 
+@@ -803,16 +822,63 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	return XRT_SUCCESS;
+ }
+ 
++/*!
++ * Is this client's Vulkan device a different device than the compositor's?
++ *
++ * Answered from the two deviceUUIDs rather than from anything the caller
++ * believes, because the whole point is that a mismatch changes which external
++ * handle types are even legal: OPAQUE_FD memory and OPAQUE_FD semaphores are
++ * specified to be importable only where deviceUUID and driverUUID match, and a
++ * failed cross-vendor OPAQUE_FD import has been observed to leave the
++ * importing device in a degraded state. So the identity is established up
++ * front and the doomed negotiation is never attempted.
++ */
++static bool
++determine_cross_device(struct client_vk_compositor *c, const xrt_uuid_t *compositor_deviceUUID)
++{
++	struct vk_bundle *vk = &c->vk;
++
++	if (debug_get_bool_option_force_cross_device()) {
++		VK_WARN(vk, "XRT_COMPOSITOR_FORCE_CROSS_DEVICE set: treating this client as cross device");
++		return true;
++	}
++
++	if (compositor_deviceUUID == NULL) {
++		// Caller does not know, keep the historical behaviour.
++		return false;
++	}
++
++	VkPhysicalDeviceIDProperties id_props = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
++	};
++	VkPhysicalDeviceProperties2 props = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++	    .pNext = &id_props,
++	};
++
++	vk->vkGetPhysicalDeviceProperties2(vk->physical_device, &props);
++
++	if (memcmp(id_props.deviceUUID, compositor_deviceUUID->data, XRT_UUID_SIZE) == 0) {
++		return false;
++	}
++
++	VK_INFO(vk, "Client and compositor are on different Vulkan devices, using cross device swapchains");
++
++	return true;
++}
++
+ struct client_vk_compositor *
+ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+                             VkInstance instance,
+                             PFN_vkGetInstanceProcAddr getProc,
+                             VkPhysicalDevice physicalDevice,
++                            const xrt_uuid_t *compositor_deviceUUID,
+                             VkDevice device,
+                             bool external_fence_fd_enabled,
+                             bool external_semaphore_fd_enabled,
+                             bool timeline_semaphore_enabled,
+                             bool image_format_list_enabled,
++                            bool dma_buf_modifier_enabled,
+                             bool debug_utils_enabled,
+                             bool renderdoc_enabled,
+                             uint32_t queueFamilyIndex,
+@@ -870,6 +936,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+ 	    external_semaphore_fd_enabled, // external_semaphore_fd_enabled
+ 	    timeline_semaphore_enabled,    // timeline_semaphore_enabled
+ 	    image_format_list_enabled,     // image_format_list_enabled
++	    dma_buf_modifier_enabled,      // dma_buf_modifier_enabled
+ 	    debug_utils_enabled,           // debug_utils_enabled
+ 	    log_level);                    // log_level
+ 	if (ret != VK_SUCCESS) {
+@@ -881,6 +948,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+ 		goto err_free;
+ 	}
+ 
++	c->cross_device = determine_cross_device(c, compositor_deviceUUID);
++
+ 	ret = vk_cmd_pool_init(&c->vk, &c->pool, 0);
+ 	if (ret != VK_SUCCESS) {
+ 		goto err_mutex;
+diff --git a/src/xrt/compositor/client/comp_vk_client.h b/src/xrt/compositor/client/comp_vk_client.h
+index 05d398266..d8faa851a 100644
+--- a/src/xrt/compositor/client/comp_vk_client.h
++++ b/src/xrt/compositor/client/comp_vk_client.h
+@@ -80,6 +80,15 @@ struct client_vk_compositor
+ 
+ 	struct vk_cmd_pool pool;
+ 
++	/*!
++	 * Does this client render on a different device than the compositor?
++	 *
++	 * Decided once, from the two deviceUUIDs, at creation time. Drives both
++	 * how swapchain images have to be allocated (dma-buf with an explicit
++	 * DRM format modifier) and which per frame sync path may be used.
++	 */
++	bool cross_device;
++
+ 	bool renderdoc_enabled;
+ 	VkCommandBuffer dcb;
+ };
+@@ -105,11 +114,13 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+                             VkInstance instance,
+                             PFN_vkGetInstanceProcAddr getProc,
+                             VkPhysicalDevice physicalDevice,
++                            const xrt_uuid_t *compositor_deviceUUID,
+                             VkDevice device,
+                             bool external_fence_fd_enabled,
+                             bool external_semaphore_fd_enabled,
+                             bool timeline_semaphore_enabled,
+                             bool image_format_list_enabled,
++                            bool dma_buf_modifier_enabled,
+                             bool debug_utils_enabled,
+                             bool renderdoc_enabled,
+                             uint32_t queueFamilyIndex,
+diff --git a/src/xrt/compositor/client/comp_vk_glue.c b/src/xrt/compositor/client/comp_vk_glue.c
+index 783e5164d..d2166e300 100644
+--- a/src/xrt/compositor/client/comp_vk_glue.c
++++ b/src/xrt/compositor/client/comp_vk_glue.c
+@@ -74,11 +74,13 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
+                            VkInstance instance,
+                            PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                            VkPhysicalDevice physical_device,
++                           const xrt_uuid_t *compositor_deviceUUID,
+                            VkDevice device,
+                            bool external_fence_fd_enabled,
+                            bool external_semaphore_fd_enabled,
+                            bool timeline_semaphore_enabled,
+                            bool image_format_list_enabled,
++                           bool dma_buf_modifier_enabled,
+                            bool debug_utils_enabled,
+                            bool renderdoc_enabled,
+                            uint32_t queue_family_index,
+@@ -89,11 +91,13 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
+ 	    instance,                                                   //
+ 	    get_instance_proc_addr,                                     //
+ 	    physical_device,                                            //
++	    compositor_deviceUUID,                                      //
+ 	    device,                                                     //
+ 	    external_fence_fd_enabled,                                  //
+ 	    external_semaphore_fd_enabled,                              //
+ 	    timeline_semaphore_enabled,                                 //
+ 	    image_format_list_enabled,                                  //
++	    dma_buf_modifier_enabled,                                   //
+ 	    debug_utils_enabled,                                        //
+ 	    renderdoc_enabled,                                          //
+ 	    queue_family_index,                                         //
+diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
+index dea3bebe1..8d5428c24 100644
+--- a/src/xrt/compositor/util/comp_swapchain.c
++++ b/src/xrt/compositor/util/comp_swapchain.c
+@@ -539,6 +539,22 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
+ 		sc->base.images[i].handle = handles[i];
+ 		sc->base.images[i].size = sc->vkic.images[i].size;
+ 		sc->base.images[i].use_dedicated_allocation = sc->vkic.images[i].use_dedicated_allocation;
++
++		/*
++		 * Zero plane_count for an ordinary allocation, so an importer
++		 * on the same device keeps taking the historical path.
++		 */
++		sc->base.images[i].drm_format_modifier = sc->vkic.images[i].drm_format_modifier;
++		sc->base.images[i].plane_count = sc->vkic.images[i].plane_count;
++		for (uint32_t p = 0; p < sc->vkic.images[i].plane_count; p++) {
++			const VkSubresourceLayout *from = &sc->vkic.images[i].plane_layouts[p];
++			struct xrt_image_plane_layout *to = &sc->base.images[i].planes[p];
++
++			to->offset = from->offset;
++			to->size = from->size;
++			to->row_pitch = from->rowPitch;
++			to->array_pitch = from->arrayPitch;
++		}
+ 	}
+ 
+ 	xrt_result_t res = do_post_create_vulkan_setup(vk, info, sc);
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 621005b74..0ef9bad7f 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -909,6 +909,21 @@ struct xrt_swapchain_create_info
+ 	 */
+ 	uint32_t format_count;
+ 	uint32_t formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT];
++
++	/*!
++	 * Set when the client that will render into these images does so on a
++	 * different graphics device than the compositor that allocates them.
++	 *
++	 * The allocator then has to produce images both devices can agree on:
++	 * on Linux that means a dma-buf with an explicit DRM format modifier
++	 * instead of an opaque, tiled, same-device-only allocation. The
++	 * resulting modifier and plane layout travel back to the client in
++	 * @ref xrt_image_native so it can build a matching image.
++	 *
++	 * False keeps the historical behaviour exactly, and is the only value
++	 * anything but a deliberately cross-device client ever sets.
++	 */
++	bool cross_device;
+ };
+ 
+ /*!
+@@ -2177,6 +2192,31 @@ struct xrt_compositor_d3d12
+  *
+  */
+ 
++/*!
++ * Layout of one memory plane of a native image.
++ *
++ * A direct echo of the subset of VkSubresourceLayout that a DRM format
++ * modifier import needs; deliberately not Vulkan-typed so it can cross the IPC
++ * boundary with the rest of @ref xrt_image_native.
++ *
++ * @ingroup xrt_iface comp
++ * @see xrt_image_native
++ */
++struct xrt_image_plane_layout
++{
++	//! Byte offset of the plane from the start of the memory.
++	uint64_t offset;
++
++	//! Byte size of the plane, informational: importers must not pass it on.
++	uint64_t size;
++
++	//! Bytes between the start of two consecutive rows.
++	uint64_t row_pitch;
++
++	//! Bytes between the start of two consecutive array layers, 0 if only one.
++	uint64_t array_pitch;
++};
++
+ /*!
+  * A single image of a swapchain based on native buffer handles.
+  *
+@@ -2204,6 +2244,30 @@ struct xrt_image_native
+ 	 */
+ 	bool use_dedicated_allocation;
+ 
++	/*!
++	 * DRM format modifier the exporter created the image with.
++	 *
++	 * Only meaningful when @ref plane_count is non-zero.
++	 */
++	uint64_t drm_format_modifier;
++
++	/*!
++	 * Number of valid entries in @ref planes.
++	 *
++	 * Zero — what every allocator produced before cross-device support, and
++	 * what every same-device allocation still produces — means the handle
++	 * carries no explicit layout and has to be imported the historical,
++	 * opaque, same-device way. Non-zero means the handle is a dma-buf
++	 * created with @ref drm_format_modifier, and an importer has to
++	 * describe that exact layout to its own driver.
++	 *
++	 * Zero is therefore the safe value for a zero-initialised struct.
++	 */
++	uint32_t plane_count;
++
++	//! Per memory plane layout, first @ref plane_count entries valid.
++	struct xrt_image_plane_layout planes[XRT_MAX_IMAGE_PLANES];
++
+ 	/*!
+ 	 * Is the native buffer handle a DXGI handle?
+ 	 *
+diff --git a/src/xrt/include/xrt/xrt_gfx_vk.h b/src/xrt/include/xrt/xrt_gfx_vk.h
+index 1bcfa4541..66fe894c8 100644
+--- a/src/xrt/include/xrt/xrt_gfx_vk.h
++++ b/src/xrt/include/xrt/xrt_gfx_vk.h
+@@ -61,11 +61,13 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
+                            VkInstance instance,
+                            PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                            VkPhysicalDevice physical_device,
++                           const xrt_uuid_t *compositor_deviceUUID,
+                            VkDevice device,
+                            bool external_fence_fd_enabled,
+                            bool external_semaphore_fd_enabled,
+                            bool timeline_semaphore_enabled,
+                            bool image_format_list_enabled,
++                           bool dma_buf_modifier_enabled,
+                            bool debug_utils_enabled,
+                            bool renderdoc_enabled,
+                            uint32_t queue_family_index,
+diff --git a/src/xrt/include/xrt/xrt_limits.h b/src/xrt/include/xrt/xrt_limits.h
+index 0b6bc63e4..131856084 100644
+--- a/src/xrt/include/xrt/xrt_limits.h
++++ b/src/xrt/include/xrt/xrt_limits.h
+@@ -57,6 +57,13 @@
+  */
+ #define XRT_MAX_SWAPCHAIN_FORMATS 16
+ 
++/*!
++ * Max number of memory planes a native image can be made of.
++ *
++ * Matches the maximum DRM format modifier plane count.
++ */
++#define XRT_MAX_IMAGE_PLANES 4
++
+ /*!
+  * Max number of plane orientations that can be requested at a time.
+  */
+diff --git a/src/xrt/state_trackers/oxr/oxr_session_gfx_vk.c b/src/xrt/state_trackers/oxr/oxr_session_gfx_vk.c
+index a31b5435c..42b66fbb0 100644
+--- a/src/xrt/state_trackers/oxr/oxr_session_gfx_vk.c
++++ b/src/xrt/state_trackers/oxr/oxr_session_gfx_vk.c
+@@ -88,6 +88,20 @@ oxr_session_populate_vk(struct oxr_logger *log,
+ 	bool debug_utils_enabled = false;
+ 	bool renderdoc_enabled = false;
+ 
++	/*
++	 * Needed to import a swapchain image the compositor allocated on
++	 * another device. Vulkan cannot be asked which extensions an
++	 * application enabled, so this follows the same shape as the external
++	 * fence and semaphore flags above: the runtime lists them as required
++	 * for XR_KHR_vulkan_enable and enables them itself when it built the
++	 * device for XR_KHR_vulkan_enable2, so on Linux assume they are on.
++	 */
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
++	bool dma_buf_modifier_enabled = true;
++#else
++	bool dma_buf_modifier_enabled = false;
++#endif
++
+ 
+ #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+ 	if (sys->inst->extensions.KHR_vulkan_enable && sys->inst->extensions.KHR_vulkan_enable2 &&
+@@ -145,11 +159,13 @@ oxr_session_populate_vk(struct oxr_logger *log,
+ 	    next->instance,                                          //
+ 	    vkGetInstanceProcAddr,                                   //
+ 	    next->physicalDevice,                                    //
++	    &sys->xsysc->info.compositor_vk_deviceUUID,              //
+ 	    next->device,                                            //
+ 	    external_fence_fd_enabled,                               //
+ 	    external_semaphore_fd_enabled,                           //
+ 	    timeline_semaphore_enabled,                              //
+ 	    image_format_list_enabled,                               //
++	    dma_buf_modifier_enabled,                                //
+ 	    debug_utils_enabled,                                     //
+ 	    renderdoc_enabled,                                       //
+ 	    next->queueFamilyIndex,                                  //
+-- 
+2.55.0
+

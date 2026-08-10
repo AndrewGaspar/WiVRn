@@ -1,0 +1,106 @@
+From 5242c8e629836cd243589d4a10eaff41ad10ff2b Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 10 Aug 2026 15:55:21 -0600
+Subject: [PATCH 11/11] c/client: never negotiate an OPAQUE_FD timeline
+ semaphore with a client on another device
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Vulkan client compositor's per frame sync has four fallbacks and tries them
+in order. The second, submit_semaphore, uses a timeline semaphore that the
+compositor creates and the client imports through an OPAQUE_FD handle. Like
+OPAQUE_FD memory, an OPAQUE_FD semaphore is specified to be importable only
+where deviceUUID and driverUUID match the exporter's, so for a client rendering
+on a second GPU that import cannot succeed. The third fallback, submit_fence,
+exports a SYNC_FD fence, which the spec places no device restriction on, which
+was measured to genuinely order GPU work across an NVIDIA/RADV pair in both
+directions for ~0.05 ms of handover, and which the compositor is happy with
+because its wait is host side anyway.
+
+So the right path already existed; it was merely unreachable. Two changes make
+it reachable.
+
+First, the negotiation is skipped outright when the client is on another
+device, rather than attempted and recovered from. That distinction is
+load-bearing: a failed cross-vendor OPAQUE_FD semaphore import was measured to
+leave the importing NVIDIA device unable to allocate images in DEVICE_LOCAL
+memory for the remaining life of that VkDevice, while bare buffer allocations
+in the same memory type kept succeeding. Every later image allocation silently
+lands in system memory and nothing reports an error — an allocator with a
+sysmem fallback turns it into a large, invisible performance loss. A
+try-and-fall-back gate would step on that on every session, so device identity
+is established first and the doomed call is never made.
+
+Second, when setup_semaphore does fail for any other reason, that stops being
+fatal. It used to `goto err_pool`, which fails the whole client compositor and
+therefore the session, over the loss of one of four sync paths. It leaves
+c->sync.xcsem NULL on failure, so submit_semaphore simply declines and
+submit_fence takes over; a warning now says so.
+
+A cross-device client that also cannot export sync_fd fences gets a warning
+that per frame sync will fall back to vkQueueWaitIdle, since that combination
+is worth knowing about rather than silently slow.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/compositor/client/comp_vk_client.c | 40 ++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index 6d013f542..c353f496b 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -958,10 +958,46 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+ 	VK_NAME_COMMAND_POOL(&c->vk, c->pool.pool, "client_vk_compositor command pool");
+ 
+ #ifdef VK_KHR_timeline_semaphore
+-	if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
++	/*
++	 * The per frame client to compositor sync has four fallbacks and this is
++	 * the second of them: a timeline semaphore the compositor creates and
++	 * this client imports through an OPAQUE_FD handle. OPAQUE_FD semaphores
++	 * are specified to be importable only where deviceUUID and driverUUID
++	 * match the exporter's, so on a client that renders on another device
++	 * the import is guaranteed to fail — and failing it is not free. A
++	 * failed cross-vendor OPAQUE_FD semaphore import has been measured to
++	 * leave the importing device unable to allocate images in device local
++	 * memory for the rest of that VkDevice's life, silently relocating every
++	 * later allocation into system memory. So the negotiation is not tried
++	 * and caught: device identity is settled first and the doomed attempt is
++	 * never made.
++	 *
++	 * The next fallback, submit_fence, exports a SYNC_FD fence, which the
++	 * spec places no device restriction on and which genuinely orders work
++	 * between two vendors' GPUs. It is what a cross-device client wants
++	 * anyway, and the compositor's wait is host side regardless.
++	 */
++	if (c->cross_device) {
++		VK_INFO((&c->vk),
++		        "Client renders on another device: skipping the OPAQUE_FD timeline semaphore and using the "
++		        "sync_fd fence path");
++
++		if (!c->vk.external.fence_sync_fd) {
++			VK_WARN((&c->vk),
++			        "This device cannot export sync_fd fences either, per frame sync will fall back to "
++			        "vkQueueWaitIdle");
++		}
++	} else if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
+ 		xret = setup_semaphore(c);
+ 		if (xret != XRT_SUCCESS) {
+-			goto err_pool;
++			/*
++			 * Not fatal. setup_semaphore leaves c->sync.xcsem NULL
++			 * when it fails, so submit_semaphore declines and the
++			 * fence path takes over. Aborting compositor creation
++			 * here instead would turn a degraded sync path into a
++			 * failed session.
++			 */
++			VK_WARN((&c->vk), "Could not set up the timeline semaphore, using the fence path instead");
+ 		}
+ 	}
+ #endif
+-- 
+2.55.0
+

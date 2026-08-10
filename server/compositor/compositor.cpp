@@ -723,6 +723,9 @@ compositor::compositor(wivrn_session & session) :
 	        vk.has_device_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME),
 	        std::get<vk::PhysicalDeviceVulkan12Features>(vk.feat).timelineSemaphore,
 	        true, // in Vulkan 1.2
+	        // Needed to allocate swapchain images a client on another GPU can import.
+	        vk.has_device_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) and
+	                vk.has_device_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME),
 	        vk.has_instance_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME),
 	        log_level);
 	vk::detail::resultCheck(vk::Result(res), "vk_init_from_given");
