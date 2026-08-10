@@ -12,6 +12,46 @@ If you installed WiVRn from a flatpack, the config is in `$HOME/.var/app/io.gith
 
 All elements are optional and have default values.
 
+## `client-gpu`
+Default value: unset, meaning the GPU the compositor itself uses.
+
+The GPU that OpenXR applications are told to render on, when it should not be the one the server
+composites and encodes on. On a laptop with both an integrated and a discrete GPU this is what lets
+a game run on the discrete GPU while the compositor stays on the integrated one.
+
+Accepted forms, all naming the same thing:
+
+- a DRM render or primary node path, `"/dev/dri/renderD128"` or `"/dev/dri/card1"`;
+- the bare node name, `"renderD128"` or `"card1"`;
+- the Vulkan device UUID as 32 hexadecimal digits, `"0fec34e97f02f760a848bc113180d8ec"`. Case is
+  ignored and `-`, `:` and spaces may be used as separators, so what `vulkaninfo` prints can be
+  pasted directly. Use this form if two drivers expose the same physical GPU, since a node path can
+  then be ambiguous and is refused as such.
+
+`null` is the same as leaving it out.
+
+The named GPU must be visible to the server's own Vulkan instance, so an ICD filter such as
+`VK_DRIVER_FILES` or `VK_ICD_FILENAMES` that hides it will make the server refuse to start, with the
+devices it *could* see listed in the message.
+
+Setting this has costs, and they are worth knowing before you do:
+
+- Swapchain images have to be allocated in a layout both GPUs can read, which is slower to write into
+  than the layout a single GPU would have chosen.
+- Only the formats both GPUs can share are advertised, which is fewer than one GPU alone supports.
+  Depth formats in particular are generally not shareable, so composition layers with depth become
+  unavailable.
+- Multiview swapchains may be impossible, depending on the drivers; an application that asks for one
+  is refused with an error saying so rather than failing later.
+
+### Example
+```json
+{
+  "client-gpu": "/dev/dri/renderD128",
+  "encoder": {"encoder": "vaapi", "device": "/dev/dri/renderD129"}
+}
+```
+
 ## `bit-depth`
 Default value: `8` (bits)
 
