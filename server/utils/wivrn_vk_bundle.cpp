@@ -307,6 +307,11 @@ wivrn::vk_bundle::vk_bundle() :
 		        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 #endif
 
+// To take a swapchain image back from a client on another vendor's GPU.
+#ifdef VK_EXT_queue_family_foreign
+		        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+#endif
+
 // For vulkan video encode
 #ifdef VK_KHR_video_queue
 		        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,

@@ -40,6 +40,10 @@ class layer_squasher
 {
 	const bool partially_bound_desc;
 	const uint32_t image_array_size;
+	//! The queue family that samples the layers, i.e. the one that acquires them.
+	const uint32_t queue_family_index;
+	//! Whether VK_EXT_queue_family_foreign is enabled on the compositor's device.
+	const bool queue_family_foreign;
 	vk::raii::Sampler clamp_to_border_black;
 	vk::raii::Sampler clamp_to_edge;
 	std::array<buffer_allocation, 2> ubo;

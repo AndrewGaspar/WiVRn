@@ -43,11 +43,16 @@
 #include "shaders/layer_defines.inc.glsl"
 #include "util/comp_layer_accum.h"
 #include "util/comp_render_helpers.h"
+#include "util/comp_swapchain.h"
+#include "util/u_logging.h"
+#include "vk/vk_helpers.h"
 
 #include <algorithm>
 #include <array>
 #include <format>
 #include <ranges>
+#include <span>
+#include <vector>
 
 namespace
 {
@@ -147,6 +152,134 @@ const struct comp_swapchain_image &
 get_layer_depth_image(const comp_layer & layer, uint32_t swapchain_index, uint32_t image_index)
 {
 	return reinterpret_cast<struct comp_swapchain *>(comp_layer_get_depth_swapchain(&layer, swapchain_index))->images[image_index];
+}
+
+/*!
+ * Take ownership of every swapchain image a client on another GPU released to
+ * this frame's composite.
+ *
+ * A swapchain image the client renders into is memory two drivers share. The
+ * client hands it over with a queue family ownership release to
+ * VK_QUEUE_FAMILY_FOREIGN_EXT -- "the next reader is not my kind of device" --
+ * which obliges its driver to leave the memory in the state the DRM format
+ * modifier describes rather than a private one. That release is only half of a
+ * transfer, and the half that makes the pixels readable here is this acquire.
+ * Without it the compositor samples memory no barrier ever made visible to it:
+ * it happens to work on a single device, where the release was never really a
+ * release, and is not defined across two.
+ *
+ * Both halves name the same two layouts, as a queue family ownership transfer
+ * that also changes layout requires, so the layouts are recomputed here from
+ * the swapchain's own format exactly as the client computes them from theirs.
+ *
+ * Same-device swapchains are left completely alone; there the release still
+ * goes to VK_QUEUE_FAMILY_EXTERNAL and is still unmatched, which is what has
+ * always happened and is harmless when one device owns both ends.
+ */
+void acquire_cross_device_images(vk::raii::CommandBuffer & cmd,
+                                 uint32_t queue_family_index,
+                                 bool queue_family_foreign,
+                                 const comp_layer_accum & layers)
+{
+	std::vector<vk::ImageMemoryBarrier> barriers;
+
+	auto acquire = [&](xrt_swapchain * xsc, uint32_t image_index) {
+		if (not xsc)
+			return;
+
+		auto * sc = reinterpret_cast<struct comp_swapchain *>(xsc);
+		if (not sc->vkic.info.cross_device or image_index >= sc->vkic.image_count)
+			return;
+
+		const vk::Image image = sc->vkic.images[image_index].handle;
+
+		// The same image can back several layers; transfer it once.
+		if (std::ranges::any_of(barriers, [&](const auto & b) { return b.image == image; }))
+			return;
+
+		const auto format = VkFormat(sc->vkic.info.format);
+
+		barriers.push_back(vk::ImageMemoryBarrier{
+		        // Ignored for an acquire; the release made the writes available.
+		        .srcAccessMask = {},
+		        .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+		        .oldLayout = vk::ImageLayout(vk_csci_get_barrier_optimal_layout(format)),
+		        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+		        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+		        .dstQueueFamilyIndex = queue_family_index,
+		        .image = image,
+		        .subresourceRange = {
+		                .aspectMask = vk::ImageAspectFlags(vk_csci_get_barrier_aspect_mask(format)),
+		                .levelCount = VK_REMAINING_MIP_LEVELS,
+		                .layerCount = VK_REMAINING_ARRAY_LAYERS,
+		        },
+		});
+	};
+
+	for (const auto & layer: std::span(layers.layers, layers.layer_count))
+	{
+		const xrt_layer_data & data = layer.data;
+
+		switch (data.type)
+		{
+			case XRT_LAYER_PROJECTION:
+				for (uint32_t view = 0; view < view_count; ++view)
+					acquire(comp_layer_get_swapchain(&layer, view),
+					        data.proj.v[view].sub.image_index);
+				break;
+			case XRT_LAYER_PROJECTION_DEPTH:
+				for (uint32_t view = 0; view < view_count; ++view)
+				{
+					acquire(comp_layer_get_swapchain(&layer, view),
+					        data.depth.v[view].sub.image_index);
+					acquire(comp_layer_get_depth_swapchain(&layer, view),
+					        data.depth.d[view].sub.image_index);
+				}
+				break;
+			case XRT_LAYER_QUAD:
+				acquire(comp_layer_get_swapchain(&layer, 0), data.quad.sub.image_index);
+				break;
+			case XRT_LAYER_CYLINDER:
+				acquire(comp_layer_get_swapchain(&layer, 0), data.cylinder.sub.image_index);
+				break;
+			case XRT_LAYER_EQUIRECT2:
+				acquire(comp_layer_get_swapchain(&layer, 0), data.equirect2.sub.image_index);
+				break;
+			default:
+				// Unsupported types are skipped by the compositing loop too.
+				break;
+		}
+	}
+
+	if (barriers.empty())
+		return;
+
+	if (not queue_family_foreign)
+	{
+		/*
+		 * The client releases to FOREIGN whenever it is on another
+		 * device, so leaving the transfer unmatched here is a real
+		 * correctness gap and not merely a missed optimisation. It should
+		 * be unreachable: both drivers on any machine this mode is for
+		 * advertise the extension, and it is asked for unconditionally.
+		 */
+		static bool once = [] {
+			U_LOG_E("A client renders on another GPU, but %s is not available on the compositor's "
+			        "device, so its swapchain images cannot be acquired from it. Expect corruption.",
+			        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+			return true;
+		}();
+		(void)once;
+		return;
+	}
+
+	cmd.pipelineBarrier(
+	        vk::PipelineStageFlagBits::eTopOfPipe,
+	        vk::PipelineStageFlagBits::eComputeShader,
+	        {},
+	        {},
+	        {},
+	        barriers);
 }
 
 uint32_t
@@ -320,6 +453,8 @@ namespace wivrn
 layer_squasher::layer_squasher(vk_bundle & vk, vk::Extent3D target_size) :
         partially_bound_desc{bool(std::get<vk::PhysicalDeviceVulkan12Features>(vk.feat).descriptorBindingPartiallyBound)},
         image_array_size{std::min<uint32_t>(vk.physical_device.getProperties().limits.maxPerStageDescriptorSampledImages, RENDER_MAX_IMAGES_SIZE)},
+        queue_family_index{vk.queue.family_index},
+        queue_family_foreign{vk.has_device_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)},
         clamp_to_border_black{vk.device,
                               vk::SamplerCreateInfo{
                                       .magFilter = vk::Filter::eLinear,
@@ -394,6 +529,12 @@ layer_squasher::do_layers(
         const comp_layer_accum & layers,
         const xrt_rect & min_size)
 {
+	/*
+	 * Before anything samples them. Once per frame rather than once per view:
+	 * the two views share the layer images, and ownership is taken once.
+	 */
+	acquire_cross_device_images(cmd, queue_family_index, queue_family_foreign, layers);
+
 	// get the head/pose to reproject to
 	const pose_data poses{hmd, frame_interval_ns, frame, layers};
 	const auto extent3D = render_target.info().extent;
