@@ -38,6 +38,9 @@
 #include "vk/vk_helpers.h"
 #include "vk/vk_image_allocator.h"
 
+// The server's own cross-GPU helpers, compiled in rather than reimplemented.
+#include "utils/cross_gpu.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -380,6 +383,15 @@ struct options
 	bool same_device;
 	bool probe_opaque_fd_semaphore;
 	uint32_t timing_iters;
+
+	/*!
+	 * The round 2 checks, which allocate nothing and are cheap enough to run
+	 * by default. Naming any of them runs only those, for when the question
+	 * is about one of them alone.
+	 */
+	bool check_formats;
+	bool check_import_gate;
+	bool check_client_gpu;
 };
 
 static bool
@@ -788,6 +800,245 @@ probe_opaque_fd_semaphore(struct gpu *server, struct gpu *client)
 	return true;
 }
 
+/*
+ *
+ * Round 2: what the two devices agree on before anything is allocated.
+ *
+ */
+
+/*!
+ * The formats the compositor evaluates, in Monado's own order.
+ *
+ * Taken from the macro rather than copied, so this cannot drift from the list
+ * comp_vulkan_formats_check walks.
+ */
+static const struct
+{
+	VkFormat format;
+	const char *name;
+	enum xrt_swapchain_usage_bits bits;
+} k_formats[] = {
+#define XG_COLOR(FORMAT) {VK_FORMAT_##FORMAT, "VK_FORMAT_" #FORMAT, XRT_SWAPCHAIN_USAGE_COLOR},
+#define XG_DS(FORMAT) {VK_FORMAT_##FORMAT, "VK_FORMAT_" #FORMAT, XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL},
+    VK_CSCI_FORMATS(XG_COLOR, XG_DS, XG_DS, XG_DS)
+#undef XG_COLOR
+#undef XG_DS
+};
+
+/*!
+ * The four formats §4.2 of the research measured as surviving the cross-vendor
+ * modifier intersection. If any of them stops surviving, the advertised list
+ * has narrowed in a way that would break real applications, and that is a
+ * result worth failing on rather than printing.
+ */
+static const VkFormat k_required_cross_device_formats[] = {
+    VK_FORMAT_R8G8B8A8_UNORM,
+    VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_B8G8R8A8_UNORM,
+    VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+};
+
+static void
+print_format_list(VkInstance instance, struct gpu *server, struct gpu *client, const char *what)
+{
+	printf("\n  --- advertised swapchain formats: %s ---\n", what);
+
+	uint32_t kept = 0;
+	uint32_t min_layers = UINT32_MAX;
+
+	for (size_t i = 0; i < ARRAY_SIZE(k_formats); i++) {
+		VkImageUsageFlags usage = vk_csci_get_image_usage_flags(&server->bundle, k_formats[i].format,
+		                                                        k_formats[i].bits);
+
+		struct xg_format_agreement a = xg_agree_on_format(instance, vkGetInstanceProcAddr, server->phys,
+		                                                  client->phys, k_formats[i].format, usage);
+
+		if (a.supported) {
+			kept++;
+			if (a.max_array_layers < min_layers) {
+				min_layers = a.max_array_layers;
+			}
+			printf("      %-40s KEPT     up to %u array layer(s)\n", k_formats[i].name,
+			       a.max_array_layers);
+		} else {
+			printf("      %-40s dropped  (%s)\n", k_formats[i].name, a.rejected_by);
+		}
+	}
+
+	printf("      => %u format(s), at most %u array layer(s)\n", kept, min_layers == UINT32_MAX ? 0 : min_layers);
+}
+
+static bool
+run_format_agreement_test(VkInstance instance, struct gpu *server, struct gpu *client, bool same)
+{
+	bool ok = true;
+
+	printf("\n=== format agreement ===");
+
+	// The baseline: a device sharing with itself, which must lose nothing.
+	print_format_list(instance, server, server, "compositor GPU with itself (the same-device case)");
+
+	if (same) {
+		printf("\n  (only one device selected, skipping the two-GPU list)\n");
+		return ok;
+	}
+
+	print_format_list(instance, server, client, "compositor GPU -> client GPU (cross-device)");
+
+	printf("\n  the four formats §4.2 measured as surviving:\n");
+	for (size_t i = 0; i < ARRAY_SIZE(k_required_cross_device_formats); i++) {
+		const VkFormat format = k_required_cross_device_formats[i];
+
+		// Colour formats, all four of them.
+		VkImageUsageFlags usage =
+		    vk_csci_get_image_usage_flags(&server->bundle, format, XRT_SWAPCHAIN_USAGE_COLOR);
+
+		struct xg_format_agreement a = xg_agree_on_format(instance, vkGetInstanceProcAddr, server->phys,
+		                                                  client->phys, format, usage);
+
+		printf("      %-40s %s\n", vk_format_string(format), a.supported ? "OK" : "MISSING");
+		if (!a.supported) {
+			fprintf(stderr, "FAIL: %s does not survive the cross-device intersection (%s)\n",
+			        vk_format_string(format), a.rejected_by);
+			ok = false;
+		}
+	}
+
+	return ok;
+}
+
+/*!
+ * The gate the client compositor runs before it asks for a swapchain.
+ *
+ * Calls the very function patch 0013 made public and wired into
+ * client_vk_swapchain_create, on the importing device, so that what is checked
+ * here is what a real client checks and not a restatement of it.
+ */
+static bool
+run_import_gate_test(struct gpu *client, const struct options *opt)
+{
+	bool ok = true;
+
+	printf("\n=== client-side import gate (array size) ===\n");
+
+	VkResult single = vk_check_dma_buf_import_support(&client->bundle, VK_FORMAT_R8G8B8A8_UNORM,
+	                                                  XRT_SWAPCHAIN_USAGE_COLOR, VK_DMA_BUF_MOD_LINEAR, 1);
+	printf("      array_size 1: %s\n", single == VK_SUCCESS ? "accepted" : vk_result_string(single));
+	if (single != VK_SUCCESS) {
+		fprintf(stderr, "FAIL: a one layer cross-device swapchain must be accepted\n");
+		ok = false;
+	}
+
+	VkResult multi = vk_check_dma_buf_import_support(&client->bundle, VK_FORMAT_R8G8B8A8_UNORM,
+	                                                 XRT_SWAPCHAIN_USAGE_COLOR, VK_DMA_BUF_MOD_LINEAR, 2);
+	printf("      array_size 2: %s\n", multi == VK_SUCCESS ? "accepted" : vk_result_string(multi));
+
+	/*
+	 * Either answer is legitimate and which one it is depends on the driver
+	 * -- what must not happen is an accept here followed by a failure later.
+	 * So the accept is cross-checked against an actual allocation, which is
+	 * what --array-size 2 does, and the refusal is checked for being the
+	 * early one rather than a bare vkCreateImage error.
+	 */
+	if (multi == VK_SUCCESS) {
+		printf("      this device imports multiview swapchains; run --array-size 2 to confirm end to end\n");
+	} else {
+		printf("      multiview swapchains are refused before the compositor allocates anything, which "
+		       "is the XG6 design\n");
+	}
+
+	(void)opt;
+	return ok;
+}
+
+/*!
+ * Every spelling the "client-gpu" configuration key accepts, resolved against
+ * the devices actually present, plus one that must not resolve.
+ */
+static bool
+run_client_gpu_resolution_test(VkInstance instance, struct gpu *gpus, uint32_t gpu_count)
+{
+	bool ok = true;
+
+	printf("\n=== client-gpu resolution ===\n");
+
+	// Unset must give back the compositor's own device, unchanged.
+	{
+		struct xg_gpu_description got = {0};
+		char err[2048] = {0};
+		bool res = xg_resolve_client_gpu(instance, vkGetInstanceProcAddr, gpus[0].phys, NULL, &got, err,
+		                                 sizeof(err));
+		printf("      (unset)%*s -> %s\n", 34, "", res ? got.name : err);
+		if (!res || got.device != gpus[0].phys) {
+			fprintf(stderr, "FAIL: an unset client-gpu must resolve to the compositor's device\n");
+			ok = false;
+		}
+	}
+
+	for (uint32_t i = 0; i < gpu_count; i++) {
+		struct xg_gpu_description described = {0};
+		if (!xg_describe_gpu(instance, vkGetInstanceProcAddr, gpus[i].phys, &described)) {
+			fprintf(stderr, "FAIL: could not describe GPU %u\n", i);
+			ok = false;
+			continue;
+		}
+
+		printf("\n      %s\n", described.name);
+
+		// Every spelling of this one device, including two of the UUID.
+		char uuid_lower[VK_UUID_SIZE * 2 + 1] = {0};
+		char uuid_dashed[VK_UUID_SIZE * 3 + 1] = {0};
+		for (uint32_t b = 0, o = 0, d = 0; b < VK_UUID_SIZE; b++, o += 2, d += 3) {
+			snprintf(uuid_lower + o, sizeof(uuid_lower) - o, "%02x", described.uuid[b]);
+			snprintf(uuid_dashed + d, sizeof(uuid_dashed) - d, "%02X-", described.uuid[b]);
+		}
+		uuid_dashed[strlen(uuid_dashed) - 1] = '\0';
+
+		const char *spellings[4] = {uuid_lower, uuid_dashed, NULL, NULL};
+		uint32_t spelling_count = 2;
+		char bare_node[64] = {0};
+
+		if (described.render_node[0] != '\0') {
+			spellings[spelling_count++] = described.render_node;
+			const char *slash = strrchr(described.render_node, '/');
+			snprintf(bare_node, sizeof(bare_node), "%s", slash ? slash + 1 : described.render_node);
+			spellings[spelling_count++] = bare_node;
+		}
+
+		for (uint32_t s = 0; s < spelling_count; s++) {
+			struct xg_gpu_description got = {0};
+			char err[2048] = {0};
+			bool res = xg_resolve_client_gpu(instance, vkGetInstanceProcAddr, gpus[0].phys,
+			                                 spellings[s], &got, err, sizeof(err));
+
+			const bool matched = res && got.device == gpus[i].phys;
+			printf("        %-40s -> %s\n", spellings[s], matched ? "this device" : (res ? got.name : err));
+			if (!matched) {
+				fprintf(stderr, "FAIL: \"%s\" did not resolve to %s\n", spellings[s],
+				        described.name);
+				ok = false;
+			}
+		}
+	}
+
+	// And something that must be refused, with a listing rather than a guess.
+	{
+		struct xg_gpu_description got = {0};
+		char err[2048] = {0};
+		bool res = xg_resolve_client_gpu(instance, vkGetInstanceProcAddr, gpus[0].phys, "renderD999", &got,
+		                                 err, sizeof(err));
+		printf("\n      \"renderD999\" -> %s\n", res ? "RESOLVED (wrong!)" : "refused, as it must be");
+		if (res) {
+			fprintf(stderr, "FAIL: a client-gpu that names nothing must not resolve\n");
+			ok = false;
+		} else {
+			printf("      the message it produces:\n---\n%s\n---\n", err);
+		}
+	}
+
+	return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -814,6 +1065,12 @@ main(int argc, char **argv)
 			opt.height = (uint32_t)atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--timing-iters") == 0 && i + 1 < argc) {
 			opt.timing_iters = (uint32_t)atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--formats") == 0) {
+			opt.check_formats = true;
+		} else if (strcmp(argv[i], "--import-gate") == 0) {
+			opt.check_import_gate = true;
+		} else if (strcmp(argv[i], "--client-gpu") == 0) {
+			opt.check_client_gpu = true;
 		} else {
 			fprintf(stderr, "unknown argument: %s\n", argv[i]);
 			return 2;
@@ -869,6 +1126,28 @@ main(int argc, char **argv)
 	if (opt.probe_opaque_fd_semaphore) {
 		ok = probe_opaque_fd_semaphore(server, client);
 		printf("\n%s\n", ok ? "probe done" : "probe failed");
+		return ok ? 0 : 1;
+	}
+
+	/*
+	 * The checks that only ask questions. Naming one runs it alone; naming
+	 * none runs all of them ahead of the allocating tests, since a
+	 * disagreement about what is shareable explains a later failure.
+	 */
+	const bool only_checks = opt.check_formats || opt.check_import_gate || opt.check_client_gpu;
+
+	if (!only_checks || opt.check_client_gpu) {
+		ok = run_client_gpu_resolution_test(instance, gpus, gpu_count) && ok;
+	}
+	if (!only_checks || opt.check_formats) {
+		ok = run_format_agreement_test(instance, server, client, same) && ok;
+	}
+	if (!only_checks || opt.check_import_gate) {
+		ok = run_import_gate_test(client, &opt) && ok;
+	}
+
+	if (only_checks) {
+		printf("\n%s\n", ok ? "ALL OK" : "FAILURES");
 		return ok ? 0 : 1;
 	}
 

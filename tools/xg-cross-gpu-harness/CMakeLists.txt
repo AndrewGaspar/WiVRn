@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(xg_cross_gpu_harness C)
+project(xg_cross_gpu_harness C CXX)
 
 # Test-only harness for patches/monado/0009..0011. Not part of the WiVRn build:
 # it links the patched Monado helpers out of an existing WiVRn server build so
@@ -12,7 +12,13 @@ endif()
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
 
-add_executable(xg_harness xg_harness.c)
+# The server's cross-GPU helpers are compiled straight in, so that the config
+# key resolution and the format agreement the harness checks are the ones the
+# server runs. The file depends on nothing but Vulkan and the standard library
+# for exactly this reason.
+add_executable(xg_harness xg_harness.c ${CMAKE_CURRENT_LIST_DIR}/../../server/utils/cross_gpu.cpp)
+
+target_compile_features(xg_harness PRIVATE cxx_std_23)
 
 target_include_directories(
     xg_harness
@@ -20,6 +26,7 @@ target_include_directories(
             ${MONADO_SRC}/src/xrt/auxiliary
             ${MONADO_BUILD}/src/xrt/include
             ${MONADO_BUILD}/src/xrt/auxiliary/vk
+            ${CMAKE_CURRENT_LIST_DIR}/../../server
     )
 
 target_link_libraries(
@@ -36,3 +43,10 @@ target_link_libraries(
     )
 
 target_compile_options(xg_harness PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# Designated initialisers value-initialise the rest, which is the point of using
+# them on Vulkan structs; -Wextra disagrees.
+set_source_files_properties(
+    ${CMAKE_CURRENT_LIST_DIR}/../../server/utils/cross_gpu.cpp
+    PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers
+    )
