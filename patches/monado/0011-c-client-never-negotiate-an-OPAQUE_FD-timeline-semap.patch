@@ -1,4 +1,4 @@
-From 5242c8e629836cd243589d4a10eaff41ad10ff2b Mon Sep 17 00:00:00 2001
+From ad83e37c61932c5672c818937419fb76daa9a920 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:55:21 -0600
 Subject: [PATCH 11/11] c/client: never negotiate an OPAQUE_FD timeline

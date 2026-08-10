@@ -1,4 +1,4 @@
-From a5d77b2be950a3652bc7c29a2dbc2b04b62c8f75 Mon Sep 17 00:00:00 2001
+From 83ae1aeb92d6abe0ae9bbe676a1502eb8d3e9573 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:53:51 -0600
 Subject: [PATCH 10/11] vk: import swapchain images as dma-bufs, with the
@@ -66,14 +66,14 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
 ---
  src/xrt/auxiliary/vk/vk_compositor_flags.c    |   8 +
  src/xrt/auxiliary/vk/vk_generate_inc_files.py |   4 +
- src/xrt/auxiliary/vk/vk_helpers.c             | 309 ++++++++++++++++--
+ src/xrt/auxiliary/vk/vk_helpers.c             | 327 ++++++++++++++++--
  src/xrt/compositor/client/comp_vk_glue.c      |   2 +
  src/xrt/ipc/client/ipc_client_compositor.c    |   9 +
  .../ipc/server/ipc_server_handler_swapchain.c |  11 +
- src/xrt/ipc/shared/ipc_protocol.h             |  19 ++
+ src/xrt/ipc/shared/ipc_protocol.h             |  19 +
  src/xrt/ipc/shared/proto/50-swapchain.json    |   3 +-
  src/xrt/state_trackers/oxr/oxr_vulkan.c       |   5 +
- 9 files changed, 346 insertions(+), 24 deletions(-)
+ 9 files changed, 364 insertions(+), 24 deletions(-)
 
 diff --git a/src/xrt/auxiliary/vk/vk_compositor_flags.c b/src/xrt/auxiliary/vk/vk_compositor_flags.c
 index f36661a59..2c1b2c1c1 100644
@@ -110,10 +110,10 @@ index 06ce030ef..8d03f36d7 100644
          Cmd("vkGetSemaphoreFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
          Cmd("vkImportFenceFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
 diff --git a/src/xrt/auxiliary/vk/vk_helpers.c b/src/xrt/auxiliary/vk/vk_helpers.c
-index f11db377f..56b238937 100644
+index f11db377f..1bf738566 100644
 --- a/src/xrt/auxiliary/vk/vk_helpers.c
 +++ b/src/xrt/auxiliary/vk/vk_helpers.c
-@@ -1075,6 +1075,160 @@ err_image:
+@@ -1075,6 +1075,178 @@ err_image:
  // - vkGetImageMemoryRequirements
  // - maybe vkGetAndroidHardwareBufferPropertiesANDROID
  // - vk_alloc_and_bind_image_memory
@@ -128,7 +128,8 @@ index f11db377f..56b238937 100644
 +vk_check_dma_buf_import_support(struct vk_bundle *vk,
 +                                VkFormat image_format,
 +                                enum xrt_swapchain_usage_bits bits,
-+                                uint64_t modifier)
++                                uint64_t modifier,
++                                uint32_t array_size)
 +{
 +#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
 +	if (!vk->has_EXT_external_memory_dma_buf || !vk->has_EXT_image_drm_format_modifier ||
@@ -187,12 +188,29 @@ index f11db377f..56b238937 100644
 +		return VK_ERROR_FEATURE_NOT_PRESENT;
 +	}
 +
++	/*
++	 * Array limits are much tighter for modifier images than for ordinary
++	 * ones -- the NVIDIA proprietary driver allows exactly one layer -- and
++	 * without this the failure surfaces as a bare VK_ERROR_FORMAT_NOT_SUPPORTED
++	 * from vkCreateImage with nothing saying which property was the problem.
++	 */
++	if (array_size > format_properties.imageFormatProperties.maxArrayLayers) {
++		VK_ERROR(vk,
++		         "This device imports at most %u array layer(s) of %s with modifier 0x%" PRIx64
++		         ", the compositor allocated %u. A multiview swapchain cannot be shared across these two "
++		         "devices.",
++		         format_properties.imageFormatProperties.maxArrayLayers, vk_format_string(image_format),
++		         modifier, array_size);
++		return VK_ERROR_FEATURE_NOT_PRESENT;
++	}
++
 +	return VK_SUCCESS;
 +#else
 +	(void)vk;
 +	(void)image_format;
 +	(void)bits;
 +	(void)modifier;
++	(void)array_size;
 +	return VK_ERROR_FEATURE_NOT_PRESENT;
 +#endif
 +}
@@ -274,7 +292,7 @@ index f11db377f..56b238937 100644
  XRT_CHECK_RESULT VkResult
  vk_create_image_from_native(struct vk_bundle *vk,
                              const struct xrt_swapchain_create_info *info,
-@@ -1114,12 +1268,28 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1114,12 +1286,28 @@ vk_create_image_from_native(struct vk_bundle *vk,
  
  	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, image_native);
  
@@ -292,8 +310,8 @@ index f11db377f..56b238937 100644
 -		VK_ERROR(vk, "External memory handle is not importable");
 -		return VK_ERROR_INITIALIZATION_FAILED;
 +	if (import_dma_buf) {
-+		VkResult support_ret = vk_check_dma_buf_import_support(vk, image_format, info->bits,
-+		                                                       image_native->drm_format_modifier);
++		VkResult support_ret = vk_check_dma_buf_import_support(
++		    vk, image_format, info->bits, image_native->drm_format_modifier, info->array_size);
 +		if (support_ret != VK_SUCCESS) {
 +			return support_ret;
 +		}
@@ -308,7 +326,7 @@ index f11db377f..56b238937 100644
  	}
  
  	VkImageCreateFlags image_create_flags = 0;
-@@ -1142,22 +1312,63 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1142,22 +1330,63 @@ vk_create_image_from_native(struct vk_bundle *vk,
  
  #ifdef VK_KHR_image_format_list
  	VkFormat formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT] = {0};
@@ -375,7 +393,7 @@ index f11db377f..56b238937 100644
  	// In
  	VkImageCreateInfo vk_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-@@ -1169,7 +1380,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1169,7 +1398,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
  	    .mipLevels = info->mip_count,
  	    .arrayLayers = info->array_size,
  	    .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -384,7 +402,7 @@ index f11db377f..56b238937 100644
  	    .usage = image_usage,
  	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
  	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-@@ -1189,11 +1400,37 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1189,11 +1418,37 @@ vk_create_image_from_native(struct vk_bundle *vk,
  #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
  	VkImportMemoryFdInfoKHR import_memory_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -424,7 +442,7 @@ index f11db377f..56b238937 100644
  #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
  	VkImportAndroidHardwareBufferInfoANDROID import_memory_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-@@ -1251,11 +1488,23 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1251,11 +1506,23 @@ vk_create_image_from_native(struct vk_bundle *vk,
  		VK_ERROR(vk, "size must be greater than 0");
  
  	} else if (requirements.size > image_native->size) {
@@ -453,7 +471,7 @@ index f11db377f..56b238937 100644
  		}
  	} else if (requirements.size < image_native->size) {
  		// it's OK if we have more memory than we need, APIs can round up
-@@ -1268,13 +1517,27 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1268,13 +1535,27 @@ vk_create_image_from_native(struct vk_bundle *vk,
  	    .buffer = VK_NULL_HANDLE,
  	};
  
