@@ -120,6 +120,7 @@ if (WIVRN_BUILD_SERVER)
 			driver/wivrn_connection.cpp
 			driver/xrt_cast.cpp
 
+			utils/cross_gpu.cpp
 			utils/wivrn_vk_bundle.cpp
 		)
 	target_compile_features(wivrn-server PRIVATE cxx_std_20)

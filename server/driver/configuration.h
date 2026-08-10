@@ -65,6 +65,18 @@ struct configuration
 	};
 
 	std::array<encoder, 3> encoders; // left, right, alpha
+
+	/*!
+	 * The GPU OpenXR applications are told to render on, when it is not the
+	 * one the compositor itself uses.
+	 *
+	 * A DRM node path ("/dev/dri/renderD128"), a bare node name
+	 * ("renderD128") or a 32 hex digit device UUID. Unset means the
+	 * compositor's own GPU, which is what every installation predating this
+	 * key gets and what keeps its behaviour identical.
+	 */
+	std::optional<std::string> client_gpu;
+
 	std::optional<uint8_t> bit_depth;
 	std::optional<std::array<float, 3>> grip_surface;
 	std::vector<std::string> application;

@@ -113,6 +113,17 @@ private:
 		comp_frame rendering{.id = -1};
 	} frame;
 
+	/*!
+	 * Drop from the advertised swapchain format list every format the
+	 * compositor's GPU and the client's GPU cannot actually share.
+	 *
+	 * Only called when they are two different GPUs. The list as built asks
+	 * one device about optimal tiling and an opaque handle type; a
+	 * cross-device swapchain is neither, and the device that has to import
+	 * it was never asked at all.
+	 */
+	void narrow_formats_to_cross_device(::vk_bundle * monado_vk);
+
 	xrt_result_t begin_session(const xrt_begin_session_info * info)
 	{
 		return XRT_SUCCESS;

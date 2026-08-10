@@ -18,11 +18,14 @@
  */
 #include "wivrn_vk_bundle.h"
 
+#include "cross_gpu.h"
+#include "driver/configuration.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "wivrn-server_shaders.h"
 #include "wivrn_config.h"
 
+#include <algorithm>
 #include <format>
 #include <ranges>
 #include <set>
@@ -212,6 +215,51 @@ wivrn::vk_bundle::vk_bundle() :
 		else if (index > phys_devices.size())
 			throw std::runtime_error(std::format("Invalid GPU index {}, must be in range 0..{}", index, phys_devices.size() - 1));
 		physical_device = std::move(phys_devices[index]);
+	}
+
+	// Which GPU do we tell OpenXR clients to render on?
+	{
+		auto get_instance_proc_addr =
+		        (PFN_vkGetInstanceProcAddr)instance.getProcAddr("vkGetInstanceProcAddr");
+
+		xg_gpu_description compositor_gpu{};
+		if (not xg_describe_gpu(*instance, get_instance_proc_addr, *physical_device, &compositor_gpu))
+			throw std::runtime_error("Could not read the compositor GPU's identity");
+
+		const auto spec = configuration().client_gpu;
+
+		xg_gpu_description client_gpu{};
+		char error[2048] = {};
+		if (not xg_resolve_client_gpu(*instance,
+		                              get_instance_proc_addr,
+		                              *physical_device,
+		                              spec ? spec->c_str() : nullptr,
+		                              &client_gpu,
+		                              error,
+		                              sizeof(error)))
+			throw std::runtime_error(error);
+
+		client_physical_device = client_gpu.device;
+		std::ranges::copy(compositor_gpu.uuid, compositor_device_uuid.begin());
+		std::ranges::copy(client_gpu.uuid, client_device_uuid.begin());
+		cross_device = compositor_device_uuid != client_device_uuid;
+
+		/*
+		 * The interesting case is worth a line at info level; the
+		 * ordinary one is not, and saying nothing there keeps the startup
+		 * log of an unconfigured server exactly as it was.
+		 */
+		if (cross_device)
+			U_LOG_I("OpenXR clients will render on %s (%s), the compositor on %s (%s). Swapchain "
+			        "images will be shared as dma-bufs between them.",
+			        client_gpu.name,
+			        client_gpu.render_node[0] ? client_gpu.render_node : "no render node",
+			        compositor_gpu.name,
+			        compositor_gpu.render_node[0] ? compositor_gpu.render_node : "no render node");
+		else if (spec)
+			U_LOG_I("client-gpu \"%s\" resolved to the compositor's own GPU (%s); nothing changes.",
+			        spec->c_str(),
+			        compositor_gpu.name);
 	}
 
 	// Select queue families

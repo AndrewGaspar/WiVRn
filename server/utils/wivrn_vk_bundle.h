@@ -20,6 +20,7 @@
 #pragma once
 
 #include "vk/vk_allocator.h"
+#include <array>
 #include <cstdint>
 #include <inplace_vector.hpp>
 #include <mutex>
@@ -113,6 +114,25 @@ struct vk_bundle
 	vk::raii::PhysicalDevice physical_device;
 	vk::raii::Device device;
 	std::optional<vk_allocator> allocator;
+
+	/*!
+	 * The GPU OpenXR clients are told to render on.
+	 *
+	 * Equal to @ref physical_device unless the "client-gpu" configuration
+	 * key names another one, in which case a client that takes the
+	 * suggestion renders on a device this process never opens: only its
+	 * VkPhysicalDevice is needed here, to publish its UUID and to ask it
+	 * what it can import.
+	 */
+	vk::PhysicalDevice client_physical_device;
+	std::array<uint8_t, VK_UUID_SIZE> compositor_device_uuid{};
+	std::array<uint8_t, VK_UUID_SIZE> client_device_uuid{};
+
+	/*!
+	 * Do the two differ? The single predicate everything cross-device hangs
+	 * off, on both sides of the IPC boundary.
+	 */
+	bool cross_device = false;
 
 	queue_data queue;
 	queue_data transfer_queue;

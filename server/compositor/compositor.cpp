@@ -35,7 +35,12 @@
 #include "driver/wivrn_session.h"
 #include "encoder/video_encoder.h"
 #include "inplace_vector.hpp"
+#include "utils/cross_gpu.h"
 #include "utils/method.h"
+
+#include <algorithm>
+#include <format>
+#include <string>
 
 #include "xrt/xrt_config_build.h" // IWYU pragma: keep
 #ifdef XRT_FEATURE_RENDERDOC
@@ -744,6 +749,9 @@ compositor::compositor(wivrn_session & session) :
 		comp_vulkan_formats_check(&c_base->vk, &formats);
 		comp_vulkan_formats_copy_to_info(&formats, &base.base.info);
 		comp_vulkan_formats_log(log_level, &formats);
+
+		if (vk.cross_device)
+			narrow_formats_to_cross_device(&c_base->vk);
 	}
 
 	comp_base_init(this);
@@ -778,6 +786,92 @@ compositor::~compositor()
 	comp_base_fini(this);
 }
 
+void compositor::narrow_formats_to_cross_device(::vk_bundle * monado_vk)
+{
+	auto & info = base.base.info;
+
+	auto get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vk.instance.getProcAddr("vkGetInstanceProcAddr");
+
+	// Which usage a format is evaluated for, kept in step with Monado's own list.
+	auto usage_bits_for = [](VkFormat format) -> xrt_swapchain_usage_bits {
+#define WIVRN_IS_COLOR(FORMAT)            \
+	if (format == VK_FORMAT_##FORMAT) \
+		return XRT_SWAPCHAIN_USAGE_COLOR;
+#define WIVRN_IS_DS(FORMAT)               \
+	if (format == VK_FORMAT_##FORMAT) \
+		return XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL;
+		VK_CSCI_FORMATS(WIVRN_IS_COLOR, WIVRN_IS_DS, WIVRN_IS_DS, WIVRN_IS_DS)
+#undef WIVRN_IS_COLOR
+#undef WIVRN_IS_DS
+		return XRT_SWAPCHAIN_USAGE_COLOR;
+	};
+
+	std::string kept_names;
+	std::string dropped_names;
+	uint32_t kept = 0;
+
+	/*
+	 * The tightest array-layer limit over the formats that survive. Reported
+	 * rather than enforced here: the swapchain the limit would reject is
+	 * created by the client, on the device that imposes the limit, and that
+	 * is where it is refused -- with a message naming the property, instead
+	 * of a format list that quietly cannot honour what it advertises.
+	 */
+	uint32_t max_array_layers = UINT32_MAX;
+
+	for (uint32_t i = 0; i < info.format_count; ++i)
+	{
+		const auto format = VkFormat(info.formats[i]);
+		const auto bits = usage_bits_for(format);
+		const auto usage = vk_csci_get_image_usage_flags(monado_vk, format, bits);
+
+		const auto agreement = xg_agree_on_format(*vk.instance,
+		                                          get_instance_proc_addr,
+		                                          *vk.physical_device,
+		                                          vk.client_physical_device,
+		                                          format,
+		                                          usage);
+
+		if (agreement.supported)
+		{
+			info.formats[kept++] = info.formats[i];
+			max_array_layers = std::min(max_array_layers, agreement.max_array_layers);
+			kept_names += std::format("\n\t{} (up to {} array layer(s))",
+			                          vk_format_string(format),
+			                          agreement.max_array_layers);
+		}
+		else
+		{
+			dropped_names += std::format("\n\t{}: rejected by {}",
+			                             vk_format_string(format),
+			                             agreement.rejected_by);
+		}
+	}
+
+	info.format_count = kept;
+
+	U_LOG_IFL_I(log_level,
+	            "Swapchain formats both GPUs can share:%s",
+	            kept_names.empty() ? "\n\tnone" : kept_names.c_str());
+
+	if (not dropped_names.empty())
+		U_LOG_IFL_W(log_level,
+		            "Swapchain formats withdrawn because the two GPUs cannot share them:%s",
+		            dropped_names.c_str());
+
+	if (kept == 0)
+		throw std::runtime_error(
+		        "The compositor's GPU and the configured client GPU have no swapchain format in common. "
+		        "Check the client-gpu setting; no OpenXR application can run in this configuration.");
+
+	if (max_array_layers < 2)
+		U_LOG_IFL_W(log_level,
+		            "These two GPUs can share at most %u swapchain array layer(s), so multiview "
+		            "swapchains will be refused. Applications that submit one texture per eye are "
+		            "unaffected.",
+		            max_array_layers);
+}
+
 xrt_system_compositor_info compositor::sys_info() const
 {
 	const auto & info = session.get_info();
@@ -797,8 +891,25 @@ xrt_system_compositor_info compositor::sys_info() const
 	        .supports_fov_mutable = true,
 	};
 
-	std::ranges::copy(dev_id.deviceUUID, res.compositor_vk_deviceUUID.data);
-	std::ranges::copy(dev_id.deviceUUID, res.client_vk_deviceUUID.data);
+	/*
+	 * These two are not the same question and stopped having the same
+	 * answer. The first is the device this process renders on; the second is
+	 * the device an OpenXR client is told to render on, which the
+	 * "client-gpu" configuration key may point elsewhere.
+	 *
+	 * Everything cross-device downstream -- how the compositor allocates
+	 * swapchain images, how the client imports them, which per frame sync
+	 * path is negotiated, which queue family owns an image between the two
+	 * -- is decided by a client comparing its own device's UUID against the
+	 * first of these. Publishing both correctly on every path, including the
+	 * ordinary path where they are equal, is therefore what makes that
+	 * comparison mean anything.
+	 */
+	std::ranges::copy(vk.compositor_device_uuid, res.compositor_vk_deviceUUID.data);
+	std::ranges::copy(vk.client_device_uuid, res.client_vk_deviceUUID.data);
+
+	// The compositor's device is what dev_id was read from; agreeing is not optional.
+	assert(std::ranges::equal(dev_id.deviceUUID, vk.compositor_device_uuid));
 	std::ranges::copy(std::span(info.available_refresh_rates).subspan(0, res.refresh_rate_count), res.refresh_rates_hz);
 	return res;
 }

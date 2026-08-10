@@ -209,6 +209,13 @@ configuration::configuration()
 		if (auto it = json.find("use-steamvr-lh"); it != json.end())
 			use_steamvr_lh = *it;
 
+		if (auto it = json.find("client-gpu"); it != json.end())
+		{
+			// null is spelled out as "no, use the compositor's GPU".
+			if (not it->is_null())
+				client_gpu = it->get<std::string>();
+		}
+
 		if (auto it = json.find("bit-depth"); it != json.end())
 			bit_depth = *it;
 
