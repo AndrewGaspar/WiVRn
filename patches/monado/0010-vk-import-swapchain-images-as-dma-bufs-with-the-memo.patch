@@ -1,24 +1,21 @@
-From 533b724f3412055c443da06021227350e7971abd Mon Sep 17 00:00:00 2001
+From d3f9a11250f1d0fd4ff42d3a1fd1157c716c56a3 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:53:51 -0600
 Subject: [PATCH 10/11] vk: import swapchain images as dma-bufs, with the
  memory type the fd actually allows
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
 
 The other half of cross-device swapchains: having the server hand out a dma-buf
 with an explicit DRM format modifier is only useful if the client rebuilds the
 same image on its own device, and vk_create_image_from_native could not. It
 asked for OPAQUE_FD, created the image VK_IMAGE_TILING_OPTIMAL with no modifier
-at all, and then picked the memory type from the *local* image's requirements —
+at all, and then picked the memory type from the *local* image's requirements --
 which is only ever correct when the memory came from this very device. The
 file's own comment said as much:
 
     // TODO memoryTypeBits from VkMemoryFdPropertiesKHR
 
 That TODO is now closed. When a native image arrives with a non-zero plane
-count — the flag that says the exporter created a modifier dma-buf — the import
+count -- the flag that says the exporter created a modifier dma-buf -- the import
 side now:
 
   - asks for VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -32,12 +29,17 @@ side now:
     routinely imported into a host-visible type on this one.
 
 Importability is checked against the modifier, not against OPTIMAL tiling: the
-existing helper asks a question about a layout the fd does not have.
+existing helper asks a question about a layout the fd does not have. The check
+also rejects an array size the importing device cannot take, because the limits
+are much tighter for modifier images -- the NVIDIA proprietary driver allows
+exactly one layer, so a multiview swapchain cannot cross that boundary at all --
+and without it the failure arrives as a bare VK_ERROR_FORMAT_NOT_SUPPORTED from
+vkCreateImage with nothing saying which property was at fault.
 
 The exported-versus-required size mismatch stops being fatal for a cross-device
 import and becomes a debug line. Two drivers padding a linear image differently
 is ordinary rather than an error, the exporter's size is documented optional,
-and the constraint that actually matters — the dma-buf being large enough — is
+and the constraint that actually matters -- the dma-buf being large enough -- is
 enforced by the importing driver at bind time. The same-device path keeps the
 hard failure and its XRT_DEBUG_VK_IGNORE_MEMORY_SIZE_MISMATCH escape hatch
 untouched.
@@ -47,34 +49,60 @@ swapchain_create reply gains a struct ipc_arg_swapchain_layout holding the
 modifier and up to four plane layouts. It is one per swapchain rather than one
 per image, exactly as the single size and dedicated-allocation flag already in
 that reply assume, and the server asserts the images agree. The generator needs
-no change — a struct in "out" is an established shape.
+no change -- a struct in "out" is an established shape.
 
-Two device extensions are added to what the runtime asks clients to enable:
-VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier, without
-which an application simply cannot import these images. They go in the required
-string for XR_KHR_vulkan_enable and in the optional list for enable2, so a
-driver that lacks them still creates a device. When they are missing the import
-fails with a message naming them rather than with an inscrutable allocation
-error.
+VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier are added to
+the *optional* device extensions the runtime enables for XR_KHR_vulkan_enable2,
+where it builds the device itself and can check support first. They are
+deliberately NOT added to xrt_gfx_vk_device_extensions: that string is handed to
+applications verbatim as extensions they must enable, so a name in it that some
+driver lacks becomes a failed vkCreateDevice for a client that never wanted
+cross-device swapchains. A client that ends up without them gets a clear error
+naming them at swapchain creation instead.
+
+For the same reason the import does not trust vk_bundle's has_EXT_* flags on
+their own: a bundle built by vk_init_from_given is told what to believe and
+cannot verify it. vkGetDeviceProcAddr returns NULL for a function whose
+extension was not enabled, so the entry points are the authority.
 
 Note for whoever brings this up against a real game: an OpenXR application that
-creates its VkDevice itself (a D3D translation layer, say) may not enable them
-even when asked, and the import will fail loudly at swapchain creation.
+creates its VkDevice itself -- a D3D translation layer, say -- may enable neither
+extension no matter what the runtime asks for, and the import will then fail
+loudly at swapchain creation.
 
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
 ---
+ doc/vulkan-extensions.md                      |   7 +
  src/xrt/auxiliary/vk/vk_compositor_flags.c    |   8 +
  src/xrt/auxiliary/vk/vk_generate_inc_files.py |   4 +
- src/xrt/auxiliary/vk/vk_helpers.c             | 327 ++++++++++++++++--
- src/xrt/compositor/client/comp_vk_glue.c      |   2 +
+ src/xrt/auxiliary/vk/vk_helpers.c             | 333 ++++++++++++++++--
+ src/xrt/compositor/client/comp_vk_glue.c      |  11 +
  src/xrt/ipc/client/ipc_client_compositor.c    |   9 +
  .../ipc/server/ipc_server_handler_swapchain.c |  11 +
  src/xrt/ipc/shared/ipc_protocol.h             |  19 +
  src/xrt/ipc/shared/proto/50-swapchain.json    |   3 +-
  src/xrt/state_trackers/oxr/oxr_vulkan.c       |   5 +
- 9 files changed, 364 insertions(+), 24 deletions(-)
+ 10 files changed, 386 insertions(+), 24 deletions(-)
 
+diff --git a/doc/vulkan-extensions.md b/doc/vulkan-extensions.md
+index 6f0f5f45c..ec64e72ac 100644
+--- a/doc/vulkan-extensions.md
++++ b/doc/vulkan-extensions.md
+@@ -124,6 +124,13 @@ Kept out of the preceding table to limit its width.
+     [xrt_gfx_vk_instance_extensions](@ref xrt_gfx_vk_instance_extensions)
+   * Device extensions:
+     [xrt_gfx_vk_device_extensions](@ref xrt_gfx_vk_device_extensions)
++  * Optional client device extensions, enabled by the runtime itself when
++    `XR_KHR_vulkan_enable2` is used and the physical device supports them, in
++    `optional_device_extensions` in `oxr_vulkan.c`. `VK_EXT_external_memory_dma_buf`
++    and `VK_EXT_image_drm_format_modifier` are there because importing a
++    swapchain image the compositor allocated on a *different* device needs
++    them. They are deliberately absent from the required list above, which
++    applications are told to enable verbatim.
+ 
+ * Server
+   * All these are in [comp_compositor.c](@ref comp_compositor.c), with the
 diff --git a/src/xrt/auxiliary/vk/vk_compositor_flags.c b/src/xrt/auxiliary/vk/vk_compositor_flags.c
 index f36661a59..2c1b2c1c1 100644
 --- a/src/xrt/auxiliary/vk/vk_compositor_flags.c
@@ -110,10 +138,10 @@ index 06ce030ef..8d03f36d7 100644
          Cmd("vkGetSemaphoreFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
          Cmd("vkImportFenceFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
 diff --git a/src/xrt/auxiliary/vk/vk_helpers.c b/src/xrt/auxiliary/vk/vk_helpers.c
-index f11db377f..f4308826e 100644
+index f11db377f..6be225820 100644
 --- a/src/xrt/auxiliary/vk/vk_helpers.c
 +++ b/src/xrt/auxiliary/vk/vk_helpers.c
-@@ -1075,6 +1075,178 @@ err_image:
+@@ -1075,6 +1075,184 @@ err_image:
  // - vkGetImageMemoryRequirements
  // - maybe vkGetAndroidHardwareBufferPropertiesANDROID
  // - vk_alloc_and_bind_image_memory
@@ -132,8 +160,14 @@ index f11db377f..f4308826e 100644
 +                                uint32_t array_size)
 +{
 +#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
++	/*
++	 * The has_EXT_* flags are only as good as what the bundle was told, and
++	 * vk_init_from_given cannot read back what an application enabled. The
++	 * entry points can: vkGetDeviceProcAddr returns NULL for a function
++	 * whose extension is not enabled, so they are the authority here.
++	 */
 +	if (!vk->has_EXT_external_memory_dma_buf || !vk->has_EXT_image_drm_format_modifier ||
-+	    vk->vkGetMemoryFdPropertiesKHR == NULL) {
++	    vk->vkGetMemoryFdPropertiesKHR == NULL || vk->vkGetImageDrmFormatModifierPropertiesEXT == NULL) {
 +		VK_ERROR(vk,
 +		         "Importing a cross device swapchain image needs %s and %s enabled on this device; the "
 +		         "application did not enable them",
@@ -292,7 +326,7 @@ index f11db377f..f4308826e 100644
  XRT_CHECK_RESULT VkResult
  vk_create_image_from_native(struct vk_bundle *vk,
                              const struct xrt_swapchain_create_info *info,
-@@ -1114,12 +1286,28 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1114,12 +1292,28 @@ vk_create_image_from_native(struct vk_bundle *vk,
  
  	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, image_native);
  
@@ -326,7 +360,7 @@ index f11db377f..f4308826e 100644
  	}
  
  	VkImageCreateFlags image_create_flags = 0;
-@@ -1142,22 +1330,63 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1142,22 +1336,63 @@ vk_create_image_from_native(struct vk_bundle *vk,
  
  #ifdef VK_KHR_image_format_list
  	VkFormat formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT] = {0};
@@ -393,7 +427,7 @@ index f11db377f..f4308826e 100644
  	// In
  	VkImageCreateInfo vk_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-@@ -1169,7 +1398,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1169,7 +1404,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
  	    .mipLevels = info->mip_count,
  	    .arrayLayers = info->array_size,
  	    .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -402,7 +436,7 @@ index f11db377f..f4308826e 100644
  	    .usage = image_usage,
  	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
  	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-@@ -1189,11 +1418,37 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1189,11 +1424,37 @@ vk_create_image_from_native(struct vk_bundle *vk,
  #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
  	VkImportMemoryFdInfoKHR import_memory_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -442,7 +476,7 @@ index f11db377f..f4308826e 100644
  #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
  	VkImportAndroidHardwareBufferInfoANDROID import_memory_info = {
  	    .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-@@ -1251,11 +1506,23 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1251,11 +1512,23 @@ vk_create_image_from_native(struct vk_bundle *vk,
  		VK_ERROR(vk, "size must be greater than 0");
  
  	} else if (requirements.size > image_native->size) {
@@ -471,7 +505,7 @@ index f11db377f..f4308826e 100644
  		}
  	} else if (requirements.size < image_native->size) {
  		// it's OK if we have more memory than we need, APIs can round up
-@@ -1268,13 +1535,27 @@ vk_create_image_from_native(struct vk_bundle *vk,
+@@ -1268,13 +1541,27 @@ vk_create_image_from_native(struct vk_bundle *vk,
  	    .buffer = VK_NULL_HANDLE,
  	};
  
@@ -507,27 +541,36 @@ index f11db377f..f4308826e 100644
  #if defined(XRT_GRAPHICS_BUFFER_HANDLE_CONSUMED_BY_VULKAN_IMPORT)
  	// We have consumed this fd now, make sure it's not freed again.
 diff --git a/src/xrt/compositor/client/comp_vk_glue.c b/src/xrt/compositor/client/comp_vk_glue.c
-index d2166e300..908ffa3e8 100644
+index d2166e300..cfc1929c6 100644
 --- a/src/xrt/compositor/client/comp_vk_glue.c
 +++ b/src/xrt/compositor/client/comp_vk_glue.c
-@@ -32,6 +32,8 @@ const char *xrt_gfx_vk_device_extensions = VK_KHR_DEDICATED_ALLOCATION_EXTENSION
+@@ -32,6 +32,17 @@ const char *xrt_gfx_vk_device_extensions = VK_KHR_DEDICATED_ALLOCATION_EXTENSION
  // Platform version of "external_memory"
  #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
      " " VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME
-+    // Needed to import a swapchain image allocated on another device.
-+    " " VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME " " VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME
++/*
++ * Importing a swapchain image allocated on another device also needs
++ * VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier, but
++ * they are deliberately NOT listed here. This string is handed to
++ * applications verbatim as "extensions you must enable", so a name in it
++ * that some driver lacks turns into a failed vkCreateDevice for a client
++ * that never wanted cross device swapchains in the first place. They are
++ * requested as optional for XR_KHR_vulkan_enable2, where the runtime
++ * builds the device itself and can check support first; a client that ends
++ * up without them gets a clear error naming them at swapchain creation.
++ */
  
  #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
      " " VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 diff --git a/src/xrt/ipc/client/ipc_client_compositor.c b/src/xrt/ipc/client/ipc_client_compositor.c
-index 4fc89d529..62589e099 100644
+index 4fc89d529..eba755c8d 100644
 --- a/src/xrt/ipc/client/ipc_client_compositor.c
 +++ b/src/xrt/ipc/client/ipc_client_compositor.c
 @@ -271,6 +271,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
  	uint32_t image_count;
  	uint64_t size;
  	bool use_dedicated_allocation;
-+	struct ipc_arg_swapchain_layout layout;
++	struct ipc_arg_swapchain_layout layout = XRT_STRUCT_INIT;
  
  	xret = ipc_call_swapchain_create( //
  	    icc->ipc_c,                   // connection

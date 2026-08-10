@@ -1,4 +1,4 @@
-From 909bd5e8018df86538f15b2678ed91f22ce623ea Mon Sep 17 00:00:00 2001
+From dbdbb95c8bdb64d405b82296d719eae893816dea Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:47:54 -0600
 Subject: [PATCH 09/11] vk: allocate swapchain images as dma-bufs with an
@@ -66,7 +66,7 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
  src/xrt/auxiliary/vk/vk_helpers.h             |   5 +
  src/xrt/auxiliary/vk/vk_image_allocator.c     | 190 +++++++++++++++++-
  src/xrt/auxiliary/vk/vk_image_allocator.h     |  13 ++
- src/xrt/compositor/client/comp_vk_client.c    |  69 +++++++
+ src/xrt/compositor/client/comp_vk_client.c    |  81 ++++++++
  src/xrt/compositor/client/comp_vk_client.h    |  11 +
  src/xrt/compositor/client/comp_vk_glue.c      |   4 +
  src/xrt/compositor/util/comp_swapchain.c      |  16 ++
@@ -74,7 +74,8 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
  src/xrt/include/xrt/xrt_gfx_vk.h              |   2 +
  src/xrt/include/xrt/xrt_limits.h              |   7 +
  .../state_trackers/oxr/oxr_session_gfx_vk.c   |  16 ++
- 13 files changed, 423 insertions(+), 10 deletions(-)
+ tests/tests_comp_client_vulkan.cpp            |   2 +
+ 14 files changed, 437 insertions(+), 10 deletions(-)
 
 diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
 index 4d2d9b184..a9ccbd528 100644
@@ -503,7 +504,7 @@ index 9beac50da..f155d15c3 100644
  
  struct vk_image_collection
 diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
-index 45192a68f..6d013f542 100644
+index 45192a68f..b965517b6 100644
 --- a/src/xrt/compositor/client/comp_vk_client.c
 +++ b/src/xrt/compositor/client/comp_vk_client.c
 @@ -19,6 +19,19 @@
@@ -539,7 +540,7 @@ index 45192a68f..6d013f542 100644
  	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
  	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
  
-@@ -803,16 +822,63 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+@@ -803,16 +822,75 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
  	return XRT_SUCCESS;
  }
  
@@ -566,6 +567,18 @@ index 45192a68f..6d013f542 100644
 +
 +	if (compositor_deviceUUID == NULL) {
 +		// Caller does not know, keep the historical behaviour.
++		return false;
++	}
++
++	/*
++	 * Nothing read xrt_system_compositor_info::compositor_vk_deviceUUID
++	 * before this, so a compositor that never filled it in would look like
++	 * a device that differs from every client and quietly move all of them
++	 * onto the cross device paths. An all zero UUID means "not set".
++	 */
++	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
++	if (memcmp(compositor_deviceUUID->data, zero_uuid.data, XRT_UUID_SIZE) == 0) {
++		VK_WARN(vk, "The compositor did not report a device UUID, assuming the client is on the same device");
 +		return false;
 +	}
 +
@@ -603,7 +616,7 @@ index 45192a68f..6d013f542 100644
                              bool debug_utils_enabled,
                              bool renderdoc_enabled,
                              uint32_t queueFamilyIndex,
-@@ -870,6 +936,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -870,6 +948,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  	    external_semaphore_fd_enabled, // external_semaphore_fd_enabled
  	    timeline_semaphore_enabled,    // timeline_semaphore_enabled
  	    image_format_list_enabled,     // image_format_list_enabled
@@ -611,7 +624,7 @@ index 45192a68f..6d013f542 100644
  	    debug_utils_enabled,           // debug_utils_enabled
  	    log_level);                    // log_level
  	if (ret != VK_SUCCESS) {
-@@ -881,6 +948,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -881,6 +960,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  		goto err_free;
  	}
  
@@ -687,7 +700,7 @@ index 783e5164d..d2166e300 100644
  	    renderdoc_enabled,                                          //
  	    queue_family_index,                                         //
 diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
-index dea3bebe1..8d5428c24 100644
+index dea3bebe1..94fdfdd2c 100644
 --- a/src/xrt/compositor/util/comp_swapchain.c
 +++ b/src/xrt/compositor/util/comp_swapchain.c
 @@ -539,6 +539,22 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
@@ -701,7 +714,7 @@ index dea3bebe1..8d5428c24 100644
 +		 */
 +		sc->base.images[i].drm_format_modifier = sc->vkic.images[i].drm_format_modifier;
 +		sc->base.images[i].plane_count = sc->vkic.images[i].plane_count;
-+		for (uint32_t p = 0; p < sc->vkic.images[i].plane_count; p++) {
++		for (uint32_t p = 0; p < sc->vkic.images[i].plane_count && p < XRT_MAX_IMAGE_PLANES; p++) {
 +			const VkSubresourceLayout *from = &sc->vkic.images[i].plane_layouts[p];
 +			struct xrt_image_plane_layout *to = &sc->base.images[i].planes[p];
 +
@@ -877,6 +890,26 @@ index a31b5435c..42b66fbb0 100644
  	    debug_utils_enabled,                                     //
  	    renderdoc_enabled,                                       //
  	    next->queueFamilyIndex,                                  //
+diff --git a/tests/tests_comp_client_vulkan.cpp b/tests/tests_comp_client_vulkan.cpp
+index 0193fe284..b7d0c83a5 100644
+--- a/tests/tests_comp_client_vulkan.cpp
++++ b/tests/tests_comp_client_vulkan.cpp
+@@ -138,6 +138,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
+ 	    vk->instance,                                            //
+ 	    vkGetInstanceProcAddr,                                   //
+ 	    vk->physical_device,                                     //
++	    NULL,                                                    // compositor_deviceUUID
+ 	    vk->device,
+ #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
+ 	    vk->external.fence_sync_fd,              //
+@@ -151,6 +152,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
+ #error "Need port for fence sync handles checkers"
+ #endif
+ 	    vk->has_KHR_image_format_list, // image_format_list_enabled
++	    false,                         // dma_buf_modifier_enabled
+ 	    false,                         // debug_utils_enabled
+ 	    false,                         // renderdoc_enabled
+ 	    vk->main_queue->family_index,  //
 -- 
 2.55.0
 

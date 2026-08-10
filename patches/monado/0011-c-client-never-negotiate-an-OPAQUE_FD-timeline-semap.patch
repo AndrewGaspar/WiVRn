@@ -1,11 +1,8 @@
-From c8c8e22055e37781a93d92cc62d5024e1a20cabd Mon Sep 17 00:00:00 2001
+From 8ed786f2c76a42b475b24d6a425c619b1a596c65 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:55:21 -0600
 Subject: [PATCH 11/11] c/client: never negotiate an OPAQUE_FD timeline
  semaphore with a client on another device
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
 
 The Vulkan client compositor's per frame sync has four fallbacks and tries them
 in order. The second, submit_semaphore, uses a timeline semaphore that the
@@ -27,16 +24,21 @@ load-bearing: a failed cross-vendor OPAQUE_FD semaphore import was measured to
 leave the importing NVIDIA device unable to allocate images in DEVICE_LOCAL
 memory for the remaining life of that VkDevice, while bare buffer allocations
 in the same memory type kept succeeding. Every later image allocation silently
-lands in system memory and nothing reports an error — an allocator with a
+lands in system memory and nothing reports an error -- an allocator with a
 sysmem fallback turns it into a large, invisible performance loss. A
 try-and-fall-back gate would step on that on every session, so device identity
 is established first and the doomed call is never made.
 
-Second, when setup_semaphore does fail for any other reason, that stops being
+Second, when setup_semaphore fails for a reason of its own, that stops being
 fatal. It used to `goto err_pool`, which fails the whole client compositor and
 therefore the session, over the loss of one of four sync paths. It leaves
 c->sync.xcsem NULL on failure, so submit_semaphore simply declines and
 submit_fence takes over; a warning now says so.
+
+XRT_ERROR_IPC_FAILURE stays fatal, though. There the semaphore is only the
+messenger: the connection to the compositor is gone, nothing later in the
+session will work either, and failing at session creation is far more legible
+than degrading and dying obscurely a few calls afterwards.
 
 A cross-device client that also cannot export sync_fd fences gets a warning
 that per frame sync will fall back to vkQueueWaitIdle, since that combination
@@ -45,14 +47,14 @@ is worth knowing about rather than silently slow.
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
 ---
- src/xrt/compositor/client/comp_vk_client.c | 40 ++++++++++++++++++++--
- 1 file changed, 38 insertions(+), 2 deletions(-)
+ src/xrt/compositor/client/comp_vk_client.c | 48 +++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 2 deletions(-)
 
 diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
-index 6d013f542..c353f496b 100644
+index b965517b6..6bfe38a80 100644
 --- a/src/xrt/compositor/client/comp_vk_client.c
 +++ b/src/xrt/compositor/client/comp_vk_client.c
-@@ -958,10 +958,46 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -970,10 +970,54 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  	VK_NAME_COMMAND_POOL(&c->vk, c->pool.pool, "client_vk_compositor command pool");
  
  #ifdef VK_KHR_timeline_semaphore
@@ -88,8 +90,16 @@ index 6d013f542..c353f496b 100644
 +		}
 +	} else if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
  		xret = setup_semaphore(c);
- 		if (xret != XRT_SUCCESS) {
--			goto err_pool;
+-		if (xret != XRT_SUCCESS) {
++		if (xret == XRT_ERROR_IPC_FAILURE) {
++			/*
++			 * The connection to the compositor is gone, which the
++			 * semaphore is only the messenger for. Nothing later
++			 * will work either, so fail here where it is legible.
++			 */
++			VK_ERROR((&c->vk), "Lost the compositor connection while setting up the timeline semaphore");
+ 			goto err_pool;
++		} else if (xret != XRT_SUCCESS) {
 +			/*
 +			 * Not fatal. setup_semaphore leaves c->sync.xcsem NULL
 +			 * when it fails, so submit_semaphore declines and the
