@@ -1,4 +1,4 @@
-From 5898f37b4bdfed2156b3ef2679341f856b2f36e4 Mon Sep 17 00:00:00 2001
+From 909bd5e8018df86538f15b2678ed91f22ce623ea Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:47:54 -0600
 Subject: [PATCH 09/11] vk: allocate swapchain images as dma-bufs with an
@@ -207,7 +207,7 @@ index 3a11707fa..c6ccfcde7 100644
  
  /*!
 diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.c b/src/xrt/auxiliary/vk/vk_image_allocator.c
-index de2d52bc4..1c144a055 100644
+index de2d52bc4..9e28c3ff4 100644
 --- a/src/xrt/auxiliary/vk/vk_image_allocator.c
 +++ b/src/xrt/auxiliary/vk/vk_image_allocator.c
 @@ -53,19 +53,146 @@ struct format_list_helper
@@ -471,10 +471,10 @@ index de2d52bc4..1c144a055 100644
  	for (; i < vkic->image_count && i < max_handles; i++) {
 -		ret = vk_get_native_handle_from_device_memory(vk, vkic->images[i].memory, &out_handles[i]);
 +		ret = vk_get_native_handle_from_device_memory( //
-+		    vk,                                       //
-+		    vkic->images[i].memory,                   //
++		    vk,                                        //
++		    vkic->images[i].memory,                    //
 +		    get_image_memory_handle_type(&vkic->info), //
-+		    &out_handles[i]);                         //
++		    &out_handles[i]);                          //
  		VK_CHK_ONLY_PRINT(ret, "vk_get_native_handle_from_device_memory");
  		if (ret != VK_SUCCESS) {
  			break;

@@ -1,4 +1,4 @@
-From 83ae1aeb92d6abe0ae9bbe676a1502eb8d3e9573 Mon Sep 17 00:00:00 2001
+From 533b724f3412055c443da06021227350e7971abd Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:53:51 -0600
 Subject: [PATCH 10/11] vk: import swapchain images as dma-bufs, with the
@@ -110,7 +110,7 @@ index 06ce030ef..8d03f36d7 100644
          Cmd("vkGetSemaphoreFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
          Cmd("vkImportFenceFdKHR", requires=("!defined(VK_USE_PLATFORM_WIN32_KHR)",)),
 diff --git a/src/xrt/auxiliary/vk/vk_helpers.c b/src/xrt/auxiliary/vk/vk_helpers.c
-index f11db377f..1bf738566 100644
+index f11db377f..f4308826e 100644
 --- a/src/xrt/auxiliary/vk/vk_helpers.c
 +++ b/src/xrt/auxiliary/vk/vk_helpers.c
 @@ -1075,6 +1075,178 @@ err_image:
@@ -485,13 +485,13 @@ index f11db377f..1bf738566 100644
 +#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
 +	if (import_dma_buf) {
 +		ret = alloc_and_bind_imported_image_memory( //
-+		    vk,                                    // vk_bundle
-+		    image,                                 // image
-+		    &requirements,                         // requirements
-+		    importable_type_bits,                  // type_bits
-+		    &dedicated_memory_info,                // pNext_for_allocate
-+		    __func__,                              // caller_name
-+		    out_mem);                              // out_mem
++		    vk,                                     // vk_bundle
++		    image,                                  // image
++		    &requirements,                          // requirements
++		    importable_type_bits,                   // type_bits
++		    &dedicated_memory_info,                 // pNext_for_allocate
++		    __func__,                               // caller_name
++		    out_mem);                               // out_mem
 +	} else
 +#endif
 +	{
