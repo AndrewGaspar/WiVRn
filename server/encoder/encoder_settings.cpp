@@ -27,8 +27,11 @@
 
 #include <charconv>
 #include <magic_enum.hpp>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vulkan/vulkan.hpp>
 
 #include "wivrn_config.h"
@@ -125,11 +128,14 @@ class prober
 	const bool nvidia;
 
 #if WIVRN_USE_VAAPI
-	std::unordered_map<video_codec, bool> vaapi_support;
+	// The probe must run on the same device the encoder will actually use, so the
+	// result is cached per (codec, device) pair and not per codec alone.
+	std::map<std::pair<video_codec, std::optional<std::string>>, bool> vaapi_support;
 
-	bool check_vaapi(video_codec codec)
+	bool check_vaapi(video_codec codec, const std::optional<std::string> & device)
 	{
-		if (auto it = vaapi_support.find(codec); it != vaapi_support.end())
+		const auto key = std::pair{codec, device};
+		if (auto it = vaapi_support.find(key); it != vaapi_support.end())
 			return it->second;
 		try
 		{
@@ -142,15 +148,16 @@ class prober
 			                .fps = 60,
 			                .bitrate = 50'000'000,
 			                .bit_depth = 8,
+			                .device = device,
 			        },
 			        0);
-			vaapi_support[codec] = true;
+			vaapi_support[key] = true;
 			return true;
 		}
 		catch (std::exception & e)
 		{
-			vaapi_support[codec] = false;
-			U_LOG_I("vaapi not supported for %s", std::string(magic_enum::enum_name(codec)).c_str());
+			vaapi_support[key] = false;
+			U_LOG_I("vaapi not supported for %s on %s", std::string(magic_enum::enum_name(codec)).c_str(), device ? device->c_str() : "the compositor GPU");
 			return false;
 		}
 	}
@@ -267,7 +274,7 @@ public:
 		{
 			for (auto codec: config.codec ? std::vector{*config.codec} : info.supported_codecs)
 			{
-				if (check_vaapi(codec))
+				if (check_vaapi(codec, config.device))
 					return {encoder_vaapi, codec};
 			}
 		}
@@ -368,12 +375,13 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 					                .fps = 60,
 					                .bitrate = 50'000'000,
 					                .bit_depth = bit_depth,
+					                .device = encoder.device,
 					        },
 					        0};
 				}
 				catch (std::exception & e)
 				{
-					U_LOG_I("vaapi not supported for %s %d bits", std::string(magic_enum::enum_name(encoder.codec)).c_str(), bit_depth);
+					U_LOG_I("vaapi not supported for %s %d bits on %s", std::string(magic_enum::enum_name(encoder.codec)).c_str(), bit_depth, encoder.device ? encoder.device->c_str() : "the compositor GPU");
 					return false;
 				}
 			}
