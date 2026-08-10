@@ -1,0 +1,170 @@
+From d46fd7b8b1e509c43a622016313fef62ae2c71ae Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Mon, 10 Aug 2026 17:02:43 -0600
+Subject: [PATCH 13/14] c/client: refuse a cross device swapchain the client's
+ device cannot import
+
+The swapchain format list a client is handed is built by asking the
+compositor's device about VK_IMAGE_TILING_OPTIMAL and an opaque handle type.
+For a swapchain shared between two devices that is a question about a different
+image: the real one has a DRM format modifier, travels as a dma-buf, and has to
+satisfy the importing device, which was never asked anything.
+
+Most of the difference is harmless -- all four formats in common use survive
+the stricter question on the hardware this was measured on. The array size does
+not. Drivers apply far tighter array limits to explicit-modifier images than to
+ordinary ones, one layer on at least one driver in wide use, so a multiview
+swapchain cannot cross that boundary at all. Until now that surfaced as
+VK_ERROR_FORMAT_NOT_SUPPORTED from vkCreateImage during the import, after the
+compositor had already allocated the images and with nothing naming the
+property that could not be met.
+
+The check that answers it already exists -- vk_check_dma_buf_import_support,
+which the import path runs -- so it becomes public and the client compositor
+runs it against its own device before create_swapchain crosses the IPC
+boundary. The result is XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED, which
+oxr turns into XR_ERROR_FEATURE_UNSUPPORTED from the xrCreateSwapchain the
+application called, with the reason in the log above it.
+
+There is deliberately no fallback. How a swapchain is allocated is decided once
+for the whole swapchain, by the device that does not have the limit, and an
+ordinary same-device image would be unimportable here for every layer count
+including one. Refusing multiview is the only honest answer; applications that
+submit one texture per eye, which is what OpenVR shaped clients do, are
+unaffected.
+
+Also shares the LINEAR modifier constant between the allocator and the
+importer, since agreeing on it is the point.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/auxiliary/vk/vk_helpers.c          |  6 ++++-
+ src/xrt/auxiliary/vk/vk_helpers.h          | 29 +++++++++++++++++++++
+ src/xrt/auxiliary/vk/vk_image_allocator.c  |  7 +++--
+ src/xrt/compositor/client/comp_vk_client.c | 30 ++++++++++++++++++++++
+ 4 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.c b/src/xrt/auxiliary/vk/vk_helpers.c
+index 6be225820..966925bc3 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.c
++++ b/src/xrt/auxiliary/vk/vk_helpers.c
+@@ -1081,8 +1081,12 @@ err_image:
+  * The generic external-support helper asks about OPTIMAL tiling, which is the
+  * wrong question for a modifier image and would answer for a layout the fd
+  * does not have.
++ *
++ * Declared in vk_helpers.h: the client compositor asks the same question before
++ * it commits to a swapchain, so that an unsupportable one is refused where the
++ * application called rather than several allocations later.
+  */
+-static VkResult
++VkResult
+ vk_check_dma_buf_import_support(struct vk_bundle *vk,
+                                 VkFormat image_format,
+                                 enum xrt_swapchain_usage_bits bits,
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index c6ccfcde7..19541f93a 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -1027,6 +1027,35 @@ vk_create_image_from_native(struct vk_bundle *vk,
+                             VkImage *out_image,
+                             VkDeviceMemory *out_mem);
+ 
++/*!
++ * DRM_FORMAT_MOD_LINEAR, spelled out so the Vulkan helpers need no libdrm
++ * header. It is the only modifier a cross-device swapchain is allocated with,
++ * being the sole entry common to every driver pair measured so far.
++ */
++#define VK_DMA_BUF_MOD_LINEAR 0ULL
++
++/*!
++ * Can this device import a dma-buf of @p modifier as an image of this format,
++ * usage and array size?
++ *
++ * The generic external-support helper asks about `VK_IMAGE_TILING_OPTIMAL`,
++ * which is the wrong question for a modifier image: it answers for a layout the
++ * fd does not have, and its array limits are the ordinary ones rather than the
++ * much tighter limits drivers apply to modifier images.
++ *
++ * Answering it before the compositor is asked to allocate anything is what
++ * turns "vkCreateImage returned VK_ERROR_FORMAT_NOT_SUPPORTED" into a sentence
++ * naming the property that could not be met.
++ *
++ * @ingroup aux_vk
++ */
++XRT_CHECK_RESULT VkResult
++vk_check_dma_buf_import_support(struct vk_bundle *vk,
++                                VkFormat image_format,
++                                enum xrt_swapchain_usage_bits bits,
++                                uint64_t modifier,
++                                uint32_t array_size);
++
+ /*!
+  * Given a DeviceMemory handle created to be exportable, outputs the native buffer type (FD on desktop Linux)
+  * equivalent.
+diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.c b/src/xrt/auxiliary/vk/vk_image_allocator.c
+index 9e28c3ff4..2391dfac9 100644
+--- a/src/xrt/auxiliary/vk/vk_image_allocator.c
++++ b/src/xrt/auxiliary/vk/vk_image_allocator.c
+@@ -75,13 +75,12 @@ get_image_memory_handle_type(const struct xrt_swapchain_create_info *info)
+ }
+ 
+ /*!
+- * DRM_FORMAT_MOD_LINEAR, spelled out so this file needs no libdrm header.
+- *
+  * The only modifier every driver pair on a heterogeneous machine has been
+  * observed to share; see the cross-vendor modifier intersection measured for
+- * this work.
++ * this work. Shared with the importing side through vk_helpers.h, since the
++ * allocator and the importer have to name the same one.
+  */
+-#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR 0ULL
++#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR VK_DMA_BUF_MOD_LINEAR
+ 
+ /*!
+  * Can this bundle actually allocate the cross-device images @p info asks for?
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index 02deae475..d43b266de 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -677,6 +677,36 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	 */
+ 	xinfo.cross_device = c->cross_device;
+ 
++	if (xinfo.cross_device) {
++		/*
++		 * Ask our own device whether it could import what is about to be
++		 * allocated, before anything is allocated. The compositor's
++		 * device is not the binding constraint here: it is generally the
++		 * more permissive of the two, and it is the import that fails.
++		 *
++		 * The array size is the term that matters in practice. Drivers
++		 * apply far tighter array limits to explicit-modifier images than
++		 * to ordinary ones -- one layer, on at least one driver in wide
++		 * use -- so a multiview swapchain simply cannot cross a device
++		 * boundary there. There is no quiet way out of that: the choice
++		 * of allocation is made once, for the whole swapchain, by the
++		 * device that does not have the problem, and an opaque
++		 * same-device image would be unimportable here for every layer
++		 * count including one. So it is refused, in the call the
++		 * application made, with a reason.
++		 */
++		ret = vk_check_dma_buf_import_support(vk, (VkFormat)xinfo.format, xinfo.bits, VK_DMA_BUF_MOD_LINEAR,
++		                                      xinfo.array_size);
++		if (ret != VK_SUCCESS) {
++			VK_ERROR(vk,
++			         "Cannot create a %ux%u %s swapchain of %u array layer(s) that this device and the "
++			         "compositor's can share; see the preceding message for which property could not be "
++			         "met",
++			         xinfo.width, xinfo.height, vk_format_string((VkFormat)xinfo.format), xinfo.array_size);
++			return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++		}
++	}
++
+ 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
+ 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
+ 
+-- 
+2.55.0
+

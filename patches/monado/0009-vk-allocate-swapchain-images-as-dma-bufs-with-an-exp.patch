@@ -1,7 +1,7 @@
-From dbdbb95c8bdb64d405b82296d719eae893816dea Mon Sep 17 00:00:00 2001
+From e3361712d8880023683a5642cd534dfb053c4bc7 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:47:54 -0600
-Subject: [PATCH 09/11] vk: allocate swapchain images as dma-bufs with an
+Subject: [PATCH 09/14] vk: allocate swapchain images as dma-bufs with an
  explicit modifier when the client is on another GPU
 
 Monado's server allocates every swapchain image and hands the client a file
@@ -66,7 +66,7 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
  src/xrt/auxiliary/vk/vk_helpers.h             |   5 +
  src/xrt/auxiliary/vk/vk_image_allocator.c     | 190 +++++++++++++++++-
  src/xrt/auxiliary/vk/vk_image_allocator.h     |  13 ++
- src/xrt/compositor/client/comp_vk_client.c    |  81 ++++++++
+ src/xrt/compositor/client/comp_vk_client.c    |  63 ++++++
  src/xrt/compositor/client/comp_vk_client.h    |  11 +
  src/xrt/compositor/client/comp_vk_glue.c      |   4 +
  src/xrt/compositor/util/comp_swapchain.c      |  16 ++
@@ -75,7 +75,7 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
  src/xrt/include/xrt/xrt_limits.h              |   7 +
  .../state_trackers/oxr/oxr_session_gfx_vk.c   |  16 ++
  tests/tests_comp_client_vulkan.cpp            |   2 +
- 14 files changed, 437 insertions(+), 10 deletions(-)
+ 14 files changed, 419 insertions(+), 10 deletions(-)
 
 diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
 index 4d2d9b184..a9ccbd528 100644
@@ -504,30 +504,10 @@ index 9beac50da..f155d15c3 100644
  
  struct vk_image_collection
 diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
-index 45192a68f..b965517b6 100644
+index 45192a68f..f64e8a235 100644
 --- a/src/xrt/compositor/client/comp_vk_client.c
 +++ b/src/xrt/compositor/client/comp_vk_client.c
-@@ -19,6 +19,19 @@
- // Prefixed with OXR since the only user right now is the OpenXR state tracker.
- DEBUG_GET_ONCE_LOG_OPTION(vulkan_log, "OXR_VULKAN_LOG", U_LOGGING_INFO)
- 
-+/*!
-+ * TEMPORARY, to be removed once the compositor can hand out a client device
-+ * that differs from its own (WP-XG5 splits the two UUIDs in WiVRn). Until then
-+ * nothing ever produces a genuine device mismatch, so there is no way to reach
-+ * the cross-device code paths on purpose. Setting this pretends the client is
-+ * on a foreign device even when it is not: the swapchains become dma-bufs with
-+ * an explicit LINEAR modifier and the OPAQUE_FD timeline semaphore is skipped.
-+ *
-+ * It is a test lever, not a feature: on a same-device setup it only makes
-+ * things slower.
-+ */
-+DEBUG_GET_ONCE_BOOL_OPTION(force_cross_device, "XRT_COMPOSITOR_FORCE_CROSS_DEVICE", false)
-+
- /*!
-  * Down-cast helper.
-  *
-@@ -671,6 +684,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+@@ -671,6 +671,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
  	struct xrt_swapchain_create_info xinfo = *info;
  	xinfo.bits |= xsccp.extra_bits;
  
@@ -540,7 +520,7 @@ index 45192a68f..b965517b6 100644
  	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
  	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
  
-@@ -803,16 +822,75 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+@@ -803,16 +809,70 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
  	return XRT_SUCCESS;
  }
  
@@ -559,11 +539,6 @@ index 45192a68f..b965517b6 100644
 +determine_cross_device(struct client_vk_compositor *c, const xrt_uuid_t *compositor_deviceUUID)
 +{
 +	struct vk_bundle *vk = &c->vk;
-+
-+	if (debug_get_bool_option_force_cross_device()) {
-+		VK_WARN(vk, "XRT_COMPOSITOR_FORCE_CROSS_DEVICE set: treating this client as cross device");
-+		return true;
-+	}
 +
 +	if (compositor_deviceUUID == NULL) {
 +		// Caller does not know, keep the historical behaviour.
@@ -616,7 +591,7 @@ index 45192a68f..b965517b6 100644
                              bool debug_utils_enabled,
                              bool renderdoc_enabled,
                              uint32_t queueFamilyIndex,
-@@ -870,6 +948,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -870,6 +930,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  	    external_semaphore_fd_enabled, // external_semaphore_fd_enabled
  	    timeline_semaphore_enabled,    // timeline_semaphore_enabled
  	    image_format_list_enabled,     // image_format_list_enabled
@@ -624,7 +599,7 @@ index 45192a68f..b965517b6 100644
  	    debug_utils_enabled,           // debug_utils_enabled
  	    log_level);                    // log_level
  	if (ret != VK_SUCCESS) {
-@@ -881,6 +960,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -881,6 +942,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  		goto err_free;
  	}
  

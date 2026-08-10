@@ -1,0 +1,94 @@
+From 71c8736d5e8e1945ff1abf7260b8f08b953530e2 Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Mon, 10 Aug 2026 17:03:13 -0600
+Subject: [PATCH 14/14] c/client: release a cross device swapchain image to
+ VK_QUEUE_FAMILY_FOREIGN_EXT
+
+When the client releases a swapchain image it transfers queue family ownership
+to VK_QUEUE_FAMILY_EXTERNAL, and nothing ever acquires it. On one device that
+asymmetry costs nothing, because the release was never really a release: the
+compositor sampling the image is the same driver that wrote it.
+
+Across a device boundary both halves of that are wrong. EXTERNAL means "a queue
+family outside this instance, on an implementation compatible with mine", which
+permits a driver to leave the image in a layout only it understands. The
+consumer here is another vendor's driver, for which the correct transfer is to
+VK_QUEUE_FAMILY_FOREIGN_EXT: it says the next reader may not be Vulkan at all,
+and obliges this driver to leave the memory in the state the DRM format
+modifier advertises. That is the transfer the cross-vendor dma-buf sharing this
+series relies on was measured with, on both drivers.
+
+So a cross device client releases to FOREIGN, and the compositor performs the
+matching acquire -- the half that actually makes the pixels readable there. The
+same-device path keeps EXTERNAL exactly as before.
+
+VK_EXT_queue_family_foreign joins the optional device extensions the runtime
+enables for XR_KHR_vulkan_enable2 clients. It cannot be verified on a device
+the application created, since the extension defines no entry points for
+vkGetDeviceProcAddr to answer for; an application that builds its own VkDevice
+and does not enable it is in the same bucket as the two dma-buf extensions this
+series already depends on, and is a bring-up risk rather than something the
+runtime can fix.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/compositor/client/comp_vk_client.c | 20 +++++++++++++++++++-
+ src/xrt/state_trackers/oxr/oxr_vulkan.c    | 10 ++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index d43b266de..6899b14aa 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -788,7 +788,25 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 		    .oldLayout = barrier_optimal_layout,
+ 		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 		    .srcQueueFamilyIndex = vk->main_queue->family_index,
+-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++		    /*
++		     * Who is being handed the image.
++		     *
++		     * VK_QUEUE_FAMILY_EXTERNAL says "another queue family outside
++		     * this instance, on an implementation compatible with mine",
++		     * which lets a driver leave the image in a private layout the
++		     * peer is assumed to understand. On the same device that is
++		     * true and harmless -- and, since nothing acquires it, it has
++		     * never had to be true.
++		     *
++		     * Across a device boundary it is not true: the compositor's
++		     * driver is another vendor's. VK_QUEUE_FAMILY_FOREIGN_EXT is
++		     * the transfer that says so, and obliges this driver to leave
++		     * the memory in the state the modifier advertises rather than
++		     * one only it can read. The compositor performs the matching
++		     * acquire; both halves name the same two layouts, as a queue
++		     * family ownership transfer with a layout change requires.
++		     */
++		    .dstQueueFamilyIndex = c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
+ 		    .image = sc->base.images[i],
+ 		    .subresourceRange = subresource_range,
+ 		};
+diff --git a/src/xrt/state_trackers/oxr/oxr_vulkan.c b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+index 06eeede65..732811b5b 100644
+--- a/src/xrt/state_trackers/oxr/oxr_vulkan.c
++++ b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+@@ -204,6 +204,16 @@ static const char *optional_device_extensions[] = {
+     // Needed to import a swapchain image allocated on another device.
+     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+     VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++#ifdef VK_EXT_queue_family_foreign
++    /*
++     * Needed to hand such an image back to the compositor properly. The
++     * consumer is a different vendor's driver, so the transfer has to be to
++     * VK_QUEUE_FAMILY_FOREIGN_EXT rather than VK_QUEUE_FAMILY_EXTERNAL:
++     * EXTERNAL lets a driver assume a compatible Vulkan implementation on the
++     * other side, which is exactly the assumption that does not hold here.
++     */
++    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++#endif
+ #endif
+ #ifdef VK_KHR_timeline_semaphore
+     VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+-- 
+2.55.0
+

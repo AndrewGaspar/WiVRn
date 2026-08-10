@@ -1,7 +1,7 @@
-From d3f9a11250f1d0fd4ff42d3a1fd1157c716c56a3 Mon Sep 17 00:00:00 2001
+From 2ea3b5c498b99b4109caa37558ffeba059852bc6 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:53:51 -0600
-Subject: [PATCH 10/11] vk: import swapchain images as dma-bufs, with the
+Subject: [PATCH 10/14] vk: import swapchain images as dma-bufs, with the
  memory type the fd actually allows
 
 The other half of cross-device swapchains: having the server hand out a dma-buf

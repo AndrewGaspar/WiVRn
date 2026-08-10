@@ -1,7 +1,7 @@
-From 8ed786f2c76a42b475b24d6a425c619b1a596c65 Mon Sep 17 00:00:00 2001
+From c89a41eaf9dbbe9c63257007a3a50e632042ff26 Mon Sep 17 00:00:00 2001
 From: Andrew Gaspar <andrew.gaspar@outlook.com>
 Date: Mon, 10 Aug 2026 15:55:21 -0600
-Subject: [PATCH 11/11] c/client: never negotiate an OPAQUE_FD timeline
+Subject: [PATCH 11/14] c/client: never negotiate an OPAQUE_FD timeline
  semaphore with a client on another device
 
 The Vulkan client compositor's per frame sync has four fallbacks and tries them
@@ -51,10 +51,10 @@ Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
  1 file changed, 46 insertions(+), 2 deletions(-)
 
 diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
-index b965517b6..6bfe38a80 100644
+index f64e8a235..02deae475 100644
 --- a/src/xrt/compositor/client/comp_vk_client.c
 +++ b/src/xrt/compositor/client/comp_vk_client.c
-@@ -970,10 +970,54 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+@@ -952,10 +952,54 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
  	VK_NAME_COMMAND_POOL(&c->vk, c->pool.pool, "client_vk_compositor command pool");
  
  #ifdef VK_KHR_timeline_semaphore

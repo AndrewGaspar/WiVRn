@@ -1,0 +1,276 @@
+From 27e5653b885988d03b89e64e82cb0d0d1ae37f7c Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Mon, 10 Aug 2026 17:02:17 -0600
+Subject: [PATCH 12/14] st/oxr: let a client legally render on a different
+ device than the compositor
+
+Two pointer identity checks reject an application whose VkPhysicalDevice is not
+the one xrGetVulkanGraphicsDeviceKHR suggested: xrCreateSession with
+XR_ERROR_VALIDATION_FAILURE, and xrCreateVulkanDeviceKHR with
+XR_ERROR_HANDLE_INVALID. Where the runtime is deliberately suggesting a GPU
+other than the compositor's, a divergent device is the intent of the
+configuration rather than a mistake, and applications that build their VkDevice
+themselves -- anything running through a translation layer, which is most of
+what runs here -- choose one by their own rules and never read the suggestion.
+
+So both checks now permit a mismatch when, and only when, the compositor
+reports two different UUIDs in xrt_system_compositor_info. Nothing downstream
+needed them to be equal: the Vulkan client compositor compares the device it is
+actually handed against the compositor's UUID and decides from that whether
+swapchain images have to cross a device boundary, so an application that
+happens to pick the compositor's own device simply gets the same-device path.
+The mismatch is still logged, since a client that ignored the suggestion by
+accident pays for the crossing.
+
+The predicate itself is one place, oxr_vk_suggests_cross_device_client. It
+requires both UUIDs to be set before answering true, because a compositor that
+fills in neither is not saying the client belongs elsewhere -- it is saying
+nothing.
+
+The third change is the failure this was really hiding. When no enumerated
+device matches the suggested UUID, oxr_vk_get_physical_device warns once and
+falls back to device 0. The application then builds on whatever happened to be
+first and fails much later inside vkAllocateMemory, which is a miserable thing
+to debug and gives no hint that a UUID went unmatched. The warning now names
+every device the instance could see, and in cross device mode -- where falling
+back means silently rendering on the wrong GPU, the exact outcome the
+configuration existed to prevent -- it is an error instead of a guess, one that
+points at the usual cause, an ICD filter hiding the wanted device.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/state_trackers/oxr/oxr_api_system.c | 22 +++++-
+ src/xrt/state_trackers/oxr/oxr_objects.h    | 14 ++++
+ src/xrt/state_trackers/oxr/oxr_session.c    | 38 ++++++++-
+ src/xrt/state_trackers/oxr/oxr_vulkan.c     | 85 ++++++++++++++++++++-
+ 4 files changed, 150 insertions(+), 9 deletions(-)
+
+diff --git a/src/xrt/state_trackers/oxr/oxr_api_system.c b/src/xrt/state_trackers/oxr/oxr_api_system.c
+index a26033564..5e391c4e0 100644
+--- a/src/xrt/state_trackers/oxr/oxr_api_system.c
++++ b/src/xrt/state_trackers/oxr/oxr_api_system.c
+@@ -446,9 +446,25 @@ oxr_xrCreateVulkanDeviceKHR(XrInstance instance,
+ 	sys->vk_get_instance_proc_addr = createInfo->pfnGetInstanceProcAddr;
+ 
+ 	if (sys->suggested_vulkan_physical_device != createInfo->vulkanPhysicalDevice) {
+-		return oxr_error(&log, XR_ERROR_HANDLE_INVALID,
+-		                 "createInfo->vulkanPhysicalDevice must be the device "
+-		                 "returned by xrGetVulkanGraphicsDeviceKHR");
++		/*
++		 * See the same relaxation in oxr_session.c: where the runtime
++		 * points clients at a GPU other than the compositor's, using a
++		 * different physical device is the intent. The device this call
++		 * creates is the one the client compositor will measure against
++		 * the compositor's UUID, so letting it through is safe and letting
++		 * it through quietly is not.
++		 */
++		if (!oxr_vk_suggests_cross_device_client(sys)) {
++			return oxr_error(&log, XR_ERROR_HANDLE_INVALID,
++			                 "createInfo->vulkanPhysicalDevice must be the device "
++			                 "returned by xrGetVulkanGraphicsDeviceKHR");
++		}
++
++		oxr_warn(&log,
++		         "createInfo->vulkanPhysicalDevice %p is not the device %p returned by "
++		         "xrGetVulkanGraphicsDeviceKHR. Allowed because this runtime suggests a client GPU "
++		         "separate from the compositor's.",
++		         (void *)createInfo->vulkanPhysicalDevice, (void *)sys->suggested_vulkan_physical_device);
+ 	}
+ 
+ 	// createInfo->vulkanAllocator can be NULL
+diff --git a/src/xrt/state_trackers/oxr/oxr_objects.h b/src/xrt/state_trackers/oxr/oxr_objects.h
+index 7ead14418..c4f0fe5cc 100644
+--- a/src/xrt/state_trackers/oxr/oxr_objects.h
++++ b/src/xrt/state_trackers/oxr/oxr_objects.h
+@@ -932,6 +932,20 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
+                             VkDevice *vulkanDevice,
+                             VkResult *vulkanResult);
+ 
++/*!
++ * Is the runtime pointing Vulkan clients at a different GPU than the one the
++ * compositor itself renders on?
++ *
++ * Answered from the two UUIDs in @ref xrt_system_compositor_info, which is the
++ * same question the client compositor asks itself before it changes how
++ * swapchain images are allocated and shared. Where this is true the graphics
++ * binding identity checks have to permit a divergent VkPhysicalDevice, because
++ * a client using a device other than the compositor's is the intent rather than
++ * the error.
++ */
++bool
++oxr_vk_suggests_cross_device_client(struct oxr_system *sys);
++
+ XrResult
+ oxr_vk_get_physical_device(struct oxr_logger *log,
+                            struct oxr_instance *inst,
+diff --git a/src/xrt/state_trackers/oxr/oxr_session.c b/src/xrt/state_trackers/oxr/oxr_session.c
+index 9eb077c18..dc6e44a6e 100644
+--- a/src/xrt/state_trackers/oxr/oxr_session.c
++++ b/src/xrt/state_trackers/oxr/oxr_session.c
+@@ -1285,10 +1285,40 @@ oxr_session_create_impl(struct oxr_logger *log,
+ 		if (sys->suggested_vulkan_physical_device != vulkan->physicalDevice) {
+ 			char *fn = sys->inst->extensions.KHR_vulkan_enable ? "xrGetVulkanGraphicsDeviceKHR"
+ 			                                                   : "xrGetVulkanGraphicsDevice2KHR";
+-			return oxr_error(
+-			    log, XR_ERROR_VALIDATION_FAILURE,
+-			    "XrGraphicsBindingVulkanKHR::physicalDevice %p must match device %p specified by %s",
+-			    (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
++
++			/*
++			 * When the runtime is deliberately suggesting a GPU other
++			 * than the compositor's, a client on a device of its own
++			 * choosing is the point of the exercise, not a mistake, so
++			 * this stops being a rejection. Applications that build
++			 * their VkDevice themselves -- anything going through a
++			 * translation layer, which is most of what runs here -- pick
++			 * a physical device by their own rules and never consult
++			 * what the runtime suggested.
++			 *
++			 * Nothing downstream needs the two to be equal: the client
++			 * compositor compares the device it is actually handed
++			 * against the compositor's UUID and decides from that
++			 * whether swapchain images have to cross a device boundary.
++			 * An application that picks the compositor's own device just
++			 * gets the ordinary same-device path.
++			 *
++			 * It is still worth saying out loud, since a client that
++			 * ignored the suggestion by accident pays for the crossing.
++			 */
++			if (!oxr_vk_suggests_cross_device_client(sys)) {
++				return oxr_error(
++				    log, XR_ERROR_VALIDATION_FAILURE,
++				    "XrGraphicsBindingVulkanKHR::physicalDevice %p must match device %p specified "
++				    "by %s",
++				    (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
++			}
++
++			oxr_warn(log,
++			         "XrGraphicsBindingVulkanKHR::physicalDevice %p is not the device %p suggested by "
++			         "%s. Allowed because this runtime suggests a client GPU separate from the "
++			         "compositor's, but the application chose a third device of its own.",
++			         (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
+ 		}
+ 
+ 		ret = oxr_session_allocate_and_init(log, sys, OXR_SESSION_GRAPHICS_EXT_VULKAN, out_session);
+diff --git a/src/xrt/state_trackers/oxr/oxr_vulkan.c b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+index 0266222c9..06eeede65 100644
+--- a/src/xrt/state_trackers/oxr/oxr_vulkan.c
++++ b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+@@ -52,6 +52,36 @@ snprint_luid(char *str, size_t size, xrt_luid_t *luid)
+ 	}
+ }
+ 
++static bool
++is_uuid_set(const xrt_uuid_t *uuid)
++{
++	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
++
++	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
++}
++
++bool
++oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
++{
++	if (sys == NULL || sys->xsysc == NULL) {
++		return false;
++	}
++
++	const struct xrt_system_compositor_info *info = &sys->xsysc->info;
++
++	/*
++	 * Both have to be reported for the question to have an answer. A
++	 * compositor that fills in neither, or only one, is not telling us that
++	 * the client belongs elsewhere -- it is telling us nothing, and the
++	 * historical single device behaviour is what it expects.
++	 */
++	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
++		return false;
++	}
++
++	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
++}
++
+ 
+ /*
+  *
+@@ -612,6 +642,14 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 	char suggested_uuid_str[UUID_STR_SIZE] = {0};
+ 	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), &sys->xsysc->info.client_vk_deviceUUID);
+ 
++	/*
++	 * Every device this instance can see, accumulated so that not finding
++	 * the suggested one can say what it did find instead. Without it the
++	 * only clue is a UUID that matched nothing.
++	 */
++	char enumerated[1024] = {0};
++	size_t enumerated_used = 0;
++
+ 	enum u_logging_level log_level = debug_get_log_option_compositor_log();
+ 	int gpu_index = -1;
+ 	for (uint32_t i = 0; i < count; i++) {
+@@ -631,8 +669,20 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 		static_assert(ARRAY_SIZE(pdidp.deviceUUID) == XRT_UUID_SIZE, "array size mismatch");
+ 
+ 		char buffer[UUID_STR_SIZE] = {0};
++		snprint_uuid(buffer, ARRAY_SIZE(buffer), (xrt_uuid_t *)pdidp.deviceUUID);
++
++		const size_t enumerated_left = ARRAY_SIZE(enumerated) - enumerated_used;
++		if (enumerated_left > 1) {
++			int written = snprintf(enumerated + enumerated_used, enumerated_left,
++			                       "\n\t#%u: %s\n\t    uuid: %s", i, pdp2.properties.deviceName, buffer);
++			// snprintf reports what it would have written, so clamp.
++			if (written > 0) {
++				enumerated_used +=
++				    ((size_t)written < enumerated_left) ? (size_t)written : enumerated_left - 1;
++			}
++		}
++
+ 		if (log_level <= U_LOGGING_DEBUG) {
+-			snprint_uuid(buffer, ARRAY_SIZE(buffer), (xrt_uuid_t *)pdidp.deviceUUID);
+ 			oxr_log(log, "GPU: #%d, uuid: %s", i, buffer);
+ 			if (pdidp.deviceLUIDValid == VK_TRUE) {
+ 				snprint_luid(buffer, ARRAY_SIZE(buffer), (xrt_luid_t *)pdidp.deviceLUID);
+@@ -650,7 +700,38 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 	}
+ 
+ 	if (gpu_index == -1) {
+-		oxr_warn(log, "Did not find runtime suggested GPU, fall back to GPU 0\n\tuuid: %s", suggested_uuid_str);
++		/*
++		 * Falling back to device 0 and only whispering about it is how a
++		 * misconfiguration turns into a bug report about vkAllocateMemory.
++		 * The application goes on to build its device on whatever happened
++		 * to be first, binds it, and fails much later and somewhere else.
++		 *
++		 * When the runtime is deliberately pointing the client at a
++		 * different GPU than the compositor's, not finding that GPU is a
++		 * configuration error and nothing good follows from guessing: the
++		 * client silently renders on the wrong device, which is the exact
++		 * outcome the configuration existed to prevent. Say so and stop.
++		 *
++		 * Otherwise keep the fallback -- some setups legitimately cannot
++		 * see the compositor's device -- but make it loud and name every
++		 * device that was actually enumerated.
++		 */
++		if (oxr_vk_suggests_cross_device_client(sys)) {
++			free(phys);
++			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
++			                 "The runtime is configured to render clients on a different GPU than the "
++			                 "compositor, but the suggested GPU is not among the %u device(s) this "
++			                 "VkInstance can see. Check the client-GPU configuration, and any ICD "
++			                 "filtering (VK_DRIVER_FILES / VK_ICD_FILENAMES) applied to this "
++			                 "process.\n\tsuggested uuid: %s\n\tenumerated:%s",
++			                 count, suggested_uuid_str, enumerated);
++		}
++
++		oxr_warn(log,
++		         "Did not find the runtime suggested GPU among the %u device(s) this VkInstance can see, "
++		         "falling back to GPU 0. Rendering will happen on a device the compositor did not ask "
++		         "for.\n\tsuggested uuid: %s\n\tenumerated:%s",
++		         count, suggested_uuid_str, enumerated);
+ 		gpu_index = 0;
+ 	}
+ 
+-- 
+2.55.0
+
