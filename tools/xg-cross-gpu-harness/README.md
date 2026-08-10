@@ -1,10 +1,11 @@
 # Cross-GPU swapchain harness (test only)
 
-Exercises the three carried Monado patches `patches/monado/0009..0011` by
-calling the patched code itself — `vk_ic_allocate`, `vk_ic_get_handles`,
-`vk_create_image_from_native`, `vk_create_and_submit_fence_native`,
-`vk_create_fence_sync_from_native` — rather than by re-implementing the call
-sequences beside them.
+Exercises the carried Monado patches `patches/monado/0009..0014`, and the
+server-side cross-GPU helpers, by calling that code itself — `vk_ic_allocate`,
+`vk_ic_get_handles`, `vk_create_image_from_native`,
+`vk_create_and_submit_fence_native`, `vk_create_fence_sync_from_native`,
+`vk_check_dma_buf_import_support`, and `server/utils/cross_gpu.cpp` compiled
+straight in — rather than by re-implementing the call sequences beside them.
 
 It stands in for the two processes those patches sit between: a *server* device
 that allocates swapchain images the way `comp_swapchain_create_init` does, and a
@@ -33,10 +34,20 @@ applied to the Monado it fetches.
 ## Run
 
 ```
-xg_harness                     # cross-device: server = AMD, client = NVIDIA
+xg_harness                     # everything: the checks below, then the swapchain tests
 xg_harness --same-device       # both roles on one GPU, flag off: the legacy path
 xg_harness --array-size 2      # multiview swapchain
 xg_harness --probe-opaque-fd-semaphore
+```
+
+Three of the checks allocate nothing and only ask the two devices questions.
+They run first by default, because a disagreement about what is shareable is
+what explains a later failure. Naming any of them runs only those:
+
+```
+xg_harness --client-gpu        # every spelling the "client-gpu" config key takes
+xg_harness --formats           # the advertised format list, with and without cross-GPU
+xg_harness --import-gate       # the array-size refusal the client makes before allocating
 ```
 
 `--probe-opaque-fd-semaphore` deliberately attempts the cross-vendor OPAQUE_FD
