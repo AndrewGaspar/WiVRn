@@ -1,0 +1,535 @@
+From d96b1ab5b68a6e20aafc55d817ec449873593c0b Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 10 Aug 2026 18:38:12 -0600
+Subject: [PATCH] st/oxr: answer "which GPU" per graphics API, not once for
+ every client
+
+xrt_system_compositor_info carries two device UUIDs: the one the compositor
+renders on, and the one suggested to clients. Since they were allowed to
+differ, every client has been handed the second one, and that is wrong for
+clients whose graphics binding is OpenGL, OpenGL ES or EGL.
+
+Such a client has no VkDevice for the suggestion to be about. It renders on
+whatever GPU its own context already lives on, and the swapchain images it
+imports were allocated by the compositor and arrive as an opaque fd --
+glImportMemoryFdEXT(GL_HANDLE_TYPE_OPAQUE_FD_EXT), importable on the device
+that exported it and on no other. The GL client compositor wraps the native
+compositor directly, never sets xrt_swapchain_create_info::cross_device, and
+has no path that could import from elsewhere. So the only device such a client
+can be pointed at is the compositor's.
+
+The failure this fixes is not hypothetical. A desktop compositor that binds
+EGL, and enables XR_KHR_vulkan_enable2 only so it can ask which GPU the
+runtime uses and refuse to start on a mismatch, asked -- and was told the GPU
+meant for Vulkan applications. It concluded the runtime had moved underneath
+it and refused every session in a connect/disconnect loop, on a configuration
+that was entirely correct.
+
+Two entry points answer this question and both are corrected:
+xrGetVulkanGraphicsDevice(2)KHR, which now consults the enabled extension set,
+and xrGetSystemEGLDeviceMND, which is an EGL question and now always answers
+with the compositor's device. The decision is taken from enabled extensions
+rather than from the graphics binding because both are asked before
+xrCreateSession, when no binding exists yet; an instance that enables both
+kinds counts as GL, since it is the binding that has to work and the Vulkan
+use is a probe.
+
+A pure-Vulkan client's answer is unchanged, byte for byte -- xrizer asserts on
+it. A runtime with one device answers identically either way, since both
+fields hold the same UUID, so nothing changes for any configuration that does
+not deliberately split them.
+
+oxr_vk_suggests_cross_device_client now measures divergence against what this
+client is told rather than against what the compositor published, so the
+graphics-binding identity checks it relaxes stay strict for a GL client, which
+has nothing to diverge.
+
+tests_oxr_client_device covers the six cases: Vulkan-only, EGL-only, both,
+each GL extension alone, one-device, and a compositor that reports no device
+of its own (where the suggestion is still all there is to answer with).
+---
+ src/xrt/state_trackers/oxr/oxr_egl.c     |  11 +-
+ src/xrt/state_trackers/oxr/oxr_objects.h |  64 +++++++++
+ src/xrt/state_trackers/oxr/oxr_system.c  |  91 ++++++++++++
+ src/xrt/state_trackers/oxr/oxr_vulkan.c  |  38 ++++-
+ tests/CMakeLists.txt                     |   5 +-
+ tests/tests_oxr_client_device.cpp        | 174 +++++++++++++++++++++++
+ 6 files changed, 376 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests_oxr_client_device.cpp
+
+diff --git a/src/xrt/state_trackers/oxr/oxr_egl.c b/src/xrt/state_trackers/oxr/oxr_egl.c
+index 5e2bb5892..1e8b46b92 100644
+--- a/src/xrt/state_trackers/oxr/oxr_egl.c
++++ b/src/xrt/state_trackers/oxr/oxr_egl.c
+@@ -84,8 +84,15 @@ oxr_egl_get_device(struct oxr_logger *log,
+ 		                 "eglQueryDevicesEXT failed or returned 0 devices");
+ 	}
+ 
+-	// Match by device UUID.
+-	const xrt_uuid_t *target_uuid = &sys->xsysc->info.client_vk_deviceUUID;
++	/*
++	 * Match by device UUID -- the compositor's, never the GPU the runtime
++	 * suggests to Vulkan applications, even where a configuration has moved
++	 * those apart. An EGL device is asked for in order to build a context to
++	 * bind with, and an EGL binding renders through the GL client
++	 * compositor, which imports the compositor's swapchain images by an
++	 * opaque fd. That import is only valid on the device that exported them.
++	 */
++	const xrt_uuid_t *target_uuid = oxr_system_get_gl_client_device_uuid(sys);
+ 
+ 	for (EGLint i = 0; i < num_devices; i++) {
+ 		uint8_t uuid[XRT_UUID_SIZE] = {0};
+diff --git a/src/xrt/state_trackers/oxr/oxr_objects.h b/src/xrt/state_trackers/oxr/oxr_objects.h
+index c4f0fe5cc..13e6e3489 100644
+--- a/src/xrt/state_trackers/oxr/oxr_objects.h
++++ b/src/xrt/state_trackers/oxr/oxr_objects.h
+@@ -662,6 +662,70 @@ oxr_system_get_by_id(struct oxr_logger *log,
+                      XrSystemId systemId,
+                      struct oxr_system **system);
+ 
++struct oxr_extension_status;
++
++/*!
++ * Did this instance enable a graphics binding extension whose swapchain images
++ * are imported by OpenGL rather than by Vulkan?
++ *
++ * @ref xrt_system_compositor_info::client_vk_deviceUUID is a suggestion aimed
++ * at applications that build their own VkDevice. A GL, GLES or EGL client has
++ * no such device: it renders on whatever GPU its own context already lives on,
++ * and the images it imports come from the compositor's device -- by an opaque
++ * fd, which is importable on the exporting device and nowhere else. So the only
++ * device such a client can be pointed at is the compositor's.
++ *
++ * Asked of the enabled extension set rather than of the graphics binding
++ * because the questions that need the answer -- "which device?" -- are all
++ * asked before @p xrCreateSession, when no binding exists yet. A client that
++ * enables both kinds, as one that binds EGL but probes with
++ * `XR_KHR_vulkan_enable2` does, counts as GL: it is the binding that has to
++ * work.
++ */
++bool
++oxr_extensions_enable_gl_graphics_binding(const struct oxr_extension_status *extensions);
++
++/*!
++ * The device UUID to answer an EGL or OpenGL client's "which device" question
++ * with: the compositor's, falling back to the suggestion when the compositor
++ * reports no device of its own.
++ */
++const xrt_uuid_t *
++oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info);
++
++/*!
++ * The device UUID to answer a Vulkan client's "which device" question with: the
++ * suggestion, unless this instance is a GL client that also enabled Vulkan, in
++ * which case @ref oxr_select_gl_client_device_uuid answers instead.
++ *
++ * Split out from @ref oxr_system_get_vk_client_device_uuid so that the choice
++ * is a pure function of an extension set and two UUIDs, and can be tested as
++ * one.
++ */
++const xrt_uuid_t *
++oxr_select_vk_client_device_uuid(const struct oxr_extension_status *extensions,
++                                 const struct xrt_system_compositor_info *info);
++
++/*!
++ * @ref oxr_select_gl_client_device_uuid for @p sys.
++ */
++const xrt_uuid_t *
++oxr_system_get_gl_client_device_uuid(struct oxr_system *sys);
++
++/*!
++ * @ref oxr_select_vk_client_device_uuid for @p sys.
++ */
++const xrt_uuid_t *
++oxr_system_get_vk_client_device_uuid(struct oxr_system *sys);
++
++/*!
++ * Is this client being answered with something other than the compositor's
++ * published client suggestion? True only where the override actually changes
++ * the answer, so that a same-device runtime -- where it cannot -- stays silent.
++ */
++bool
++oxr_system_overrides_client_device_suggestion(struct oxr_system *sys);
++
+ XrResult
+ oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSystemProperties *properties);
+ 
+diff --git a/src/xrt/state_trackers/oxr/oxr_system.c b/src/xrt/state_trackers/oxr/oxr_system.c
+index 1d86f6553..ded2e1002 100644
+--- a/src/xrt/state_trackers/oxr/oxr_system.c
++++ b/src/xrt/state_trackers/oxr/oxr_system.c
+@@ -253,6 +253,97 @@ oxr_system_get_by_id(struct oxr_logger *log, struct oxr_instance *inst, XrSystem
+ 	return XR_SUCCESS;
+ }
+ 
++
++/*
++ *
++ * Which device to point a client at.
++ *
++ */
++
++static bool
++is_uuid_set(const xrt_uuid_t *uuid)
++{
++	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
++
++	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
++}
++
++bool
++oxr_extensions_enable_gl_graphics_binding(const struct oxr_extension_status *extensions)
++{
++	if (extensions == NULL) {
++		return false;
++	}
++
++	bool gl = false;
++
++#ifdef OXR_HAVE_MNDX_egl_enable
++	gl = gl || extensions->MNDX_egl_enable;
++#endif
++#ifdef OXR_HAVE_KHR_opengl_enable
++	gl = gl || extensions->KHR_opengl_enable;
++#endif
++#ifdef OXR_HAVE_KHR_opengl_es_enable
++	gl = gl || extensions->KHR_opengl_es_enable;
++#endif
++
++	return gl;
++}
++
++const xrt_uuid_t *
++oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info)
++{
++	/*
++	 * A compositor that reports no device of its own is not describing a
++	 * topology, it is describing nothing, and the historical single answer
++	 * is the only one it can be asked for.
++	 */
++	if (!is_uuid_set(&info->compositor_vk_deviceUUID)) {
++		return &info->client_vk_deviceUUID;
++	}
++
++	return &info->compositor_vk_deviceUUID;
++}
++
++const xrt_uuid_t *
++oxr_select_vk_client_device_uuid(const struct oxr_extension_status *extensions,
++                                 const struct xrt_system_compositor_info *info)
++{
++	if (oxr_extensions_enable_gl_graphics_binding(extensions)) {
++		return oxr_select_gl_client_device_uuid(info);
++	}
++
++	return &info->client_vk_deviceUUID;
++}
++
++const xrt_uuid_t *
++oxr_system_get_gl_client_device_uuid(struct oxr_system *sys)
++{
++	assert(sys != NULL && sys->xsysc != NULL);
++
++	return oxr_select_gl_client_device_uuid(&sys->xsysc->info);
++}
++
++const xrt_uuid_t *
++oxr_system_get_vk_client_device_uuid(struct oxr_system *sys)
++{
++	assert(sys != NULL && sys->inst != NULL && sys->xsysc != NULL);
++
++	return oxr_select_vk_client_device_uuid(&sys->inst->extensions, &sys->xsysc->info);
++}
++
++bool
++oxr_system_overrides_client_device_suggestion(struct oxr_system *sys)
++{
++	if (sys == NULL || sys->inst == NULL || sys->xsysc == NULL) {
++		return false;
++	}
++
++	return oxr_system_get_vk_client_device_uuid(sys) != &sys->xsysc->info.client_vk_deviceUUID &&
++	       memcmp(oxr_system_get_vk_client_device_uuid(sys)->data, sys->xsysc->info.client_vk_deviceUUID.data,
++	              XRT_UUID_SIZE) != 0;
++}
++
+ XrResult
+ oxr_system_fill_in(
+     struct oxr_logger *log, struct oxr_instance *inst, XrSystemId systemId, uint32_t view_count, struct oxr_system *sys)
+diff --git a/src/xrt/state_trackers/oxr/oxr_vulkan.c b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+index 732811b5b..d564cfcaf 100644
+--- a/src/xrt/state_trackers/oxr/oxr_vulkan.c
++++ b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+@@ -63,7 +63,7 @@ is_uuid_set(const xrt_uuid_t *uuid)
+ bool
+ oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
+ {
+-	if (sys == NULL || sys->xsysc == NULL) {
++	if (sys == NULL || sys->inst == NULL || sys->xsysc == NULL) {
+ 		return false;
+ 	}
+ 
+@@ -79,7 +79,15 @@ oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
+ 		return false;
+ 	}
+ 
+-	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
++	/*
++	 * Against what this client is actually told, not against what the
++	 * compositor published: a client that binds EGL or GL is answered with
++	 * the compositor's own device, so nothing about it diverges and the
++	 * identity checks this predicate relaxes should stay strict for it.
++	 */
++	const xrt_uuid_t *suggested = oxr_system_get_vk_client_device_uuid(sys);
++
++	return memcmp(info->compositor_vk_deviceUUID.data, suggested->data, XRT_UUID_SIZE) != 0;
+ }
+ 
+ 
+@@ -649,8 +657,30 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 		                 "Call to vkEnumeratePhysicalDevices returned zero VkPhysicalDevices");
+ 	}
+ 
++	/*
++	 * Not necessarily the UUID the compositor published as its client
++	 * suggestion: that one is aimed at applications which build a VkDevice
++	 * and render with it, and this instance may be a GL or EGL client
++	 * asking the same question for another reason -- a diagnostic probe of
++	 * "which GPU does the runtime use", most usefully. Such a client is
++	 * answered with the compositor's device, because that is the only
++	 * device its swapchain images can be imported on.
++	 */
++	const xrt_uuid_t *suggested_uuid = oxr_system_get_vk_client_device_uuid(sys);
++
+ 	char suggested_uuid_str[UUID_STR_SIZE] = {0};
+-	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), &sys->xsysc->info.client_vk_deviceUUID);
++	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), suggested_uuid);
++
++	if (oxr_system_overrides_client_device_suggestion(sys)) {
++		char published_uuid_str[UUID_STR_SIZE] = {0};
++		snprint_uuid(published_uuid_str, ARRAY_SIZE(published_uuid_str),
++		             &sys->xsysc->info.client_vk_deviceUUID);
++		oxr_log(log,
++		        "This instance enabled an OpenGL or EGL graphics binding, so it is answered with the "
++		        "compositor's GPU rather than the GPU the runtime suggests to Vulkan "
++		        "applications.\n\tanswered: %s\n\tsuggested to Vulkan clients: %s",
++		        suggested_uuid_str, published_uuid_str);
++	}
+ 
+ 	/*
+ 	 * Every device this instance can see, accumulated so that not finding
+@@ -700,7 +730,7 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 			}
+ 		}
+ 
+-		if (memcmp(pdidp.deviceUUID, sys->xsysc->info.client_vk_deviceUUID.data, XRT_UUID_SIZE) == 0) {
++		if (memcmp(pdidp.deviceUUID, suggested_uuid->data, XRT_UUID_SIZE) == 0) {
+ 			gpu_index = i;
+ 			if (log_level <= U_LOGGING_DEBUG) {
+ 				oxr_log(log, "Using GPU #%d with uuid %s suggested by runtime", gpu_index, buffer);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0d0789d5e..3b50e4e4c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -34,7 +34,7 @@ if(XRT_HAVE_VULKAN)
+ 	list(APPEND tests tests_comp_client_vulkan tests_uv_to_tangent)
+ endif()
+ if(XRT_FEATURE_OPENXR)
+-	list(APPEND tests tests_input_transform)
++	list(APPEND tests tests_input_transform tests_oxr_client_device)
+ endif()
+ if(XRT_HAVE_OPENGL
+    AND XRT_HAVE_OPENGL_GLX
+@@ -104,6 +104,9 @@ if(XRT_FEATURE_OPENXR)
+ 	target_link_libraries(
+ 		tests_input_transform PRIVATE st_oxr xrt-interfaces xrt-external-openxr
+ 		)
++	target_link_libraries(
++		tests_oxr_client_device PRIVATE st_oxr xrt-interfaces xrt-external-openxr
++		)
+ endif()
+ if(_have_opengl_test)
+ 	target_link_libraries(
+diff --git a/tests/tests_oxr_client_device.cpp b/tests/tests_oxr_client_device.cpp
+new file mode 100644
+index 000000000..7160c318c
+--- /dev/null
++++ b/tests/tests_oxr_client_device.cpp
+@@ -0,0 +1,174 @@
++// Copyright 2026, Andrew Gaspar
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Which GPU a client is pointed at, per graphics API.
++ * @author Andrew Gaspar <andrew.gaspar@outlook.com>
++ * @ingroup tests
++ */
++
++#include "catch_amalgamated.hpp"
++
++#include <xrt/xrt_compositor.h>
++#include <xrt/xrt_defines.h>
++
++#include <oxr/oxr_objects.h>
++
++#include <cstring>
++
++
++namespace {
++
++constexpr uint8_t kCompositorByte = 0xa1; // stands in for the iGPU the compositor renders on
++constexpr uint8_t kClientByte = 0xd2;     // stands in for the dGPU a "client-gpu" key names
++
++xrt_uuid_t
++uuid_of(uint8_t byte)
++{
++	xrt_uuid_t uuid = {};
++	std::memset(uuid.data, byte, XRT_UUID_SIZE);
++	return uuid;
++}
++
++//! A cross-device runtime: the two UUIDs are reported and differ.
++xrt_system_compositor_info
++split_info()
++{
++	xrt_system_compositor_info info = {};
++	info.compositor_vk_deviceUUID = uuid_of(kCompositorByte);
++	info.client_vk_deviceUUID = uuid_of(kClientByte);
++	return info;
++}
++
++//! The ordinary runtime: one device, published in both fields.
++xrt_system_compositor_info
++same_device_info()
++{
++	xrt_system_compositor_info info = {};
++	info.compositor_vk_deviceUUID = uuid_of(kCompositorByte);
++	info.client_vk_deviceUUID = uuid_of(kCompositorByte);
++	return info;
++}
++
++bool
++is(const xrt_uuid_t *answer, uint8_t byte)
++{
++	const xrt_uuid_t expected = uuid_of(byte);
++	return std::memcmp(answer->data, expected.data, XRT_UUID_SIZE) == 0;
++}
++
++oxr_extension_status
++vulkan_only()
++{
++	oxr_extension_status ext = {};
++	ext.KHR_vulkan_enable2 = true;
++	return ext;
++}
++
++oxr_extension_status
++egl_only()
++{
++	oxr_extension_status ext = {};
++	ext.MNDX_egl_enable = true;
++	ext.KHR_opengl_es_enable = true;
++	return ext;
++}
++
++//! What the HypXRland desktop compositor enables: EGL to bind with, Vulkan to probe with.
++oxr_extension_status
++egl_and_vulkan()
++{
++	oxr_extension_status ext = egl_only();
++	ext.KHR_vulkan_enable2 = true;
++	return ext;
++}
++
++} // namespace
++
++
++TEST_CASE("oxr_client_device_selection")
++{
++	SECTION("a Vulkan application is answered with the suggested client GPU")
++	{
++		// xrizer/DXVK asserts on exactly this; it must not move.
++		const oxr_extension_status ext = vulkan_only();
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK_FALSE(oxr_extensions_enable_gl_graphics_binding(&ext));
++		CHECK(is(oxr_select_vk_client_device_uuid(&ext, &info), kClientByte));
++	}
++
++	SECTION("an EGL/GLES client is answered with the compositor's GPU")
++	{
++		const oxr_extension_status ext = egl_only();
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK(oxr_extensions_enable_gl_graphics_binding(&ext));
++		CHECK(is(oxr_select_vk_client_device_uuid(&ext, &info), kCompositorByte));
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kCompositorByte));
++	}
++
++	SECTION("a client that enables both is answered as a GL client")
++	{
++		// The binding is what has to work; the Vulkan side is a probe.
++		const oxr_extension_status ext = egl_and_vulkan();
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK(oxr_extensions_enable_gl_graphics_binding(&ext));
++		CHECK(is(oxr_select_vk_client_device_uuid(&ext, &info), kCompositorByte));
++	}
++
++	SECTION("each of the three GL binding extensions is enough on its own")
++	{
++		oxr_extension_status ext = {};
++
++		ext = {};
++		ext.MNDX_egl_enable = true;
++		CHECK(oxr_extensions_enable_gl_graphics_binding(&ext));
++
++		ext = {};
++		ext.KHR_opengl_enable = true;
++		CHECK(oxr_extensions_enable_gl_graphics_binding(&ext));
++
++		ext = {};
++		ext.KHR_opengl_es_enable = true;
++		CHECK(oxr_extensions_enable_gl_graphics_binding(&ext));
++	}
++
++	SECTION("with one device the answer does not depend on the client's API")
++	{
++		// The default path: nothing here may change what a same-device
++		// runtime hands out, whichever kind of client is asking.
++		const xrt_system_compositor_info info = same_device_info();
++		const oxr_extension_status vk = vulkan_only();
++		const oxr_extension_status gl = egl_only();
++
++		CHECK(is(oxr_select_vk_client_device_uuid(&vk, &info), kCompositorByte));
++		CHECK(is(oxr_select_vk_client_device_uuid(&gl, &info), kCompositorByte));
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kCompositorByte));
++	}
++
++	SECTION("a compositor that reports no device of its own is not second-guessed")
++	{
++		// Legacy compositors filled in only the client suggestion. Answering
++		// a GL client with a zeroed UUID would match no device at all.
++		xrt_system_compositor_info info = {};
++		info.client_vk_deviceUUID = uuid_of(kClientByte);
++
++		const oxr_extension_status gl = egl_only();
++
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kClientByte));
++		CHECK(is(oxr_select_vk_client_device_uuid(&gl, &info), kClientByte));
++	}
++
++	SECTION("no extension set at all is not a GL client")
++	{
++		CHECK_FALSE(oxr_extensions_enable_gl_graphics_binding(nullptr));
++
++		const oxr_extension_status none = {};
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK_FALSE(oxr_extensions_enable_gl_graphics_binding(&none));
++		CHECK(is(oxr_select_vk_client_device_uuid(&none, &info), kClientByte));
++	}
++}
+-- 
+2.55.0
+
