@@ -1,0 +1,530 @@
+From 0f071e5c7f35a875d2c935963030e2b237e9fce5 Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 10 Aug 2026 21:09:17 -0600
+Subject: [PATCH] st/oxr: answer "which GPU" per query, not per enabled
+ extension set
+
+xrt_system_compositor_info carries two device UUIDs: the one the compositor
+renders on, and the one suggested to clients. Since they were allowed to differ,
+two entry points have had to name a device, and they are not asking about the
+same thing. Each is now answered from the field that is about it:
+
+  xrGetVulkanGraphicsDevice(2)KHR -- "which device should a Vulkan application
+  build its VkDevice on" -- the suggestion. Byte for byte what stock answers,
+  for every client, on every runtime.
+
+  xrGetSystemEGLDeviceMND -- "which EGL device should this client build its
+  context on" -- the compositor's. An EGL binding renders through the GL client
+  compositor, which wraps the native compositor and imports its swapchain images
+  with glImportMemoryFdEXT(GL_HANDLE_TYPE_OPAQUE_FD_EXT): importable on the
+  device that exported them and on no other. There is no second device such a
+  client could be pointed at.
+
+The first attempt at this decided from the instance's enabled extension set and
+answered the compositor's device to anything that had enabled a GL, GLES or EGL
+binding extension. That is undecidable, and it broke a real client within a day.
+xrizer enables XR_KHR_vulkan_enable and XR_KHR_opengl_enable unconditionally,
+because it cannot know the game's graphics API until the first frame is
+submitted; it then binds Vulkan, and asserted -- correctly -- when the device it
+was handed was not the one DXVK had chosen. The desktop compositor this series
+was written for is the mirror image: it enables XR_MNDX_egl_enable and
+XR_KHR_vulkan_enable2, binds EGL, and asks the Vulkan query only to learn which
+GPU the runtime uses. Neither extension set says what will be bound. Only the
+query says which question is being asked, so only the query is consulted.
+
+That compositor's question -- "which GPU does this runtime composite on", which
+a compositor refusing to start on a GPU mismatch has to be able to ask -- is
+precisely what xrGetSystemEGLDeviceMND answers, and it is available to any
+client that enables XR_MND_query_egl_device whatever it goes on to bind. Where
+the two devices are apart, both queries now log which question they were asked
+and what the other would have answered, so a caller reading the answer to the
+wrong question can see that it did.
+
+oxr_vk_suggests_cross_device_client, the predicate the two graphics-binding
+identity checks relax on, becomes the same oxr_system_info_splits_client_device
+that the selection and the logging are written against, so there is one answer
+to "are these apart" in the state tracker instead of two copies of it.
+
+tests_oxr_client_device covers both queries on a split runtime, on a one-device
+runtime and on a compositor that reports no device of its own, and pins the
+property whose absence made the first attempt wrong: each answer is a pure
+function of the two published UUIDs, with nothing about the client in reach.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YBzPVhbmspmPX5nazgfbRz
+---
+ src/xrt/state_trackers/oxr/oxr_egl.c     |  24 +++-
+ src/xrt/state_trackers/oxr/oxr_objects.h |  74 +++++++++++
+ src/xrt/state_trackers/oxr/oxr_system.c  |  62 ++++++++++
+ src/xrt/state_trackers/oxr/oxr_vulkan.c  |  57 +++++----
+ tests/CMakeLists.txt                     |   5 +-
+ tests/tests_oxr_client_device.cpp        | 149 +++++++++++++++++++++++
+ 6 files changed, 347 insertions(+), 24 deletions(-)
+ create mode 100644 tests/tests_oxr_client_device.cpp
+
+diff --git a/src/xrt/state_trackers/oxr/oxr_egl.c b/src/xrt/state_trackers/oxr/oxr_egl.c
+index 5e2bb5892..d6b44b0d4 100644
+--- a/src/xrt/state_trackers/oxr/oxr_egl.c
++++ b/src/xrt/state_trackers/oxr/oxr_egl.c
+@@ -84,8 +84,28 @@ oxr_egl_get_device(struct oxr_logger *log,
+ 		                 "eglQueryDevicesEXT failed or returned 0 devices");
+ 	}
+ 
+-	// Match by device UUID.
+-	const xrt_uuid_t *target_uuid = &sys->xsysc->info.client_vk_deviceUUID;
++	/*
++	 * Match by device UUID -- the compositor's, never the GPU the runtime
++	 * suggests to Vulkan applications, even where a configuration has moved
++	 * those apart. An EGL device is asked for in order to build a context to
++	 * bind with, and an EGL binding renders through the GL client
++	 * compositor, which imports the compositor's swapchain images by an
++	 * opaque fd. That import is only valid on the device that exported them.
++	 */
++	const xrt_uuid_t *target_uuid = oxr_system_get_gl_client_device_uuid(sys);
++
++	/*
++	 * Worth a line where the two are apart, because this is then the only
++	 * query that names the compositor's own device -- and a caller checking
++	 * which GPU the runtime composites on is relying on exactly that.
++	 */
++	if (oxr_system_info_splits_client_device(&sys->xsysc->info)) {
++		oxr_log(log,
++		        "Asked which EGL device to build a context on, and this runtime renders clients on "
++		        "a GPU of their own. Answering with the compositor's, since that is the only device "
++		        "an opaque fd from it can be imported on; xrGetVulkanGraphicsDeviceKHR is the query "
++		        "that answers with the other one.");
++	}
+ 
+ 	for (EGLint i = 0; i < num_devices; i++) {
+ 		uint8_t uuid[XRT_UUID_SIZE] = {0};
+diff --git a/src/xrt/state_trackers/oxr/oxr_objects.h b/src/xrt/state_trackers/oxr/oxr_objects.h
+index c4f0fe5cc..6ad16d178 100644
+--- a/src/xrt/state_trackers/oxr/oxr_objects.h
++++ b/src/xrt/state_trackers/oxr/oxr_objects.h
+@@ -662,6 +662,80 @@ oxr_system_get_by_id(struct oxr_logger *log,
+                      XrSystemId systemId,
+                      struct oxr_system **system);
+ 
++/*!
++ * @name Which device to point a client at
++ *
++ * @ref xrt_system_compositor_info carries two device UUIDs -- the one the
++ * compositor renders on, and the one suggested to Vulkan applications -- and a
++ * configuration is allowed to move them apart. Two entry points then have to
++ * name a device, and they are asking about different things, so each answers
++ * from the field that is about it:
++ *
++ * - `xrGetVulkanGraphicsDevice(2)KHR` asks which device a *Vulkan application*
++ *   should build its VkDevice on, and is answered with the suggestion.
++ * - `xrGetSystemEGLDeviceMND` asks which EGL device a *GL, GLES or EGL client*
++ *   should build its context on, and is answered with the compositor's. Such a
++ *   client renders through the GL client compositor, which wraps the native
++ *   compositor and imports its swapchain images by an opaque fd -- importable
++ *   on the device that exported them and on no other -- so the compositor's is
++ *   the only device it can be pointed at.
++ *
++ * Neither consults the instance's enabled extension set. That was tried, and it
++ * cannot work: the set does not say what a client will bind. A desktop
++ * compositor that binds EGL enables `XR_KHR_vulkan_enable2` as well, only to ask
++ * which GPU the runtime uses; a translation layer that binds Vulkan enables
++ * `XR_KHR_opengl_enable` as well, because it cannot know the game's graphics API
++ * until the first frame is submitted. The two are indistinguishable from
++ * outside, and guessing gets one of them wrong -- which is exactly the bug that
++ * replaced the guess with this.
++ *
++ * @{
++ */
++
++/*!
++ * The device UUID to answer an EGL or OpenGL client's "which device" question
++ * with: the compositor's, falling back to the Vulkan suggestion when the
++ * compositor reports no device of its own.
++ */
++const xrt_uuid_t *
++oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info);
++
++/*!
++ * The device UUID to answer a Vulkan client's "which device" question with:
++ * always the suggestion, byte for byte what stock Monado answers. xrizer
++ * asserts that this equals the device its own translation layer picked, and a
++ * client that renders on a device it was not pointed at is the one thing this
++ * whole series exists to make legal -- but only where it is the configuration's
++ * intent, never as a surprise.
++ */
++const xrt_uuid_t *
++oxr_select_vk_client_device_uuid(const struct xrt_system_compositor_info *info);
++
++/*!
++ * Does this runtime point Vulkan clients at a different device than the one the
++ * compositor renders on? True only when both are reported and they differ, so
++ * that an ordinary single-device runtime -- and a compositor that publishes
++ * nothing -- answer false.
++ */
++bool
++oxr_system_info_splits_client_device(const struct xrt_system_compositor_info *info);
++
++/*!
++ * @ref oxr_select_gl_client_device_uuid for @p sys.
++ */
++const xrt_uuid_t *
++oxr_system_get_gl_client_device_uuid(struct oxr_system *sys);
++
++/*!
++ * @ref oxr_select_vk_client_device_uuid for @p sys.
++ */
++const xrt_uuid_t *
++oxr_system_get_vk_client_device_uuid(struct oxr_system *sys);
++
++/*!
++ * @}
++ */
++
+ XrResult
+ oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSystemProperties *properties);
+ 
+diff --git a/src/xrt/state_trackers/oxr/oxr_system.c b/src/xrt/state_trackers/oxr/oxr_system.c
+index 1d86f6553..f20a92eed 100644
+--- a/src/xrt/state_trackers/oxr/oxr_system.c
++++ b/src/xrt/state_trackers/oxr/oxr_system.c
+@@ -253,6 +253,68 @@ oxr_system_get_by_id(struct oxr_logger *log, struct oxr_instance *inst, XrSystem
+ 	return XR_SUCCESS;
+ }
+ 
++
++/*
++ *
++ * Which device to point a client at.
++ *
++ */
++
++static bool
++is_uuid_set(const xrt_uuid_t *uuid)
++{
++	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
++
++	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
++}
++
++const xrt_uuid_t *
++oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info)
++{
++	/*
++	 * A compositor that reports no device of its own is not describing a
++	 * topology, it is describing nothing, and the historical single answer
++	 * is the only one it can be asked for.
++	 */
++	if (!is_uuid_set(&info->compositor_vk_deviceUUID)) {
++		return &info->client_vk_deviceUUID;
++	}
++
++	return &info->compositor_vk_deviceUUID;
++}
++
++const xrt_uuid_t *
++oxr_select_vk_client_device_uuid(const struct xrt_system_compositor_info *info)
++{
++	return &info->client_vk_deviceUUID;
++}
++
++bool
++oxr_system_info_splits_client_device(const struct xrt_system_compositor_info *info)
++{
++	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
++		return false;
++	}
++
++	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
++}
++
++const xrt_uuid_t *
++oxr_system_get_gl_client_device_uuid(struct oxr_system *sys)
++{
++	assert(sys != NULL && sys->xsysc != NULL);
++
++	return oxr_select_gl_client_device_uuid(&sys->xsysc->info);
++}
++
++const xrt_uuid_t *
++oxr_system_get_vk_client_device_uuid(struct oxr_system *sys)
++{
++	assert(sys != NULL && sys->xsysc != NULL);
++
++	return oxr_select_vk_client_device_uuid(&sys->xsysc->info);
++}
++
+ XrResult
+ oxr_system_fill_in(
+     struct oxr_logger *log, struct oxr_instance *inst, XrSystemId systemId, uint32_t view_count, struct oxr_system *sys)
+diff --git a/src/xrt/state_trackers/oxr/oxr_vulkan.c b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+index 732811b5b..1c1a05c2e 100644
+--- a/src/xrt/state_trackers/oxr/oxr_vulkan.c
++++ b/src/xrt/state_trackers/oxr/oxr_vulkan.c
+@@ -52,14 +52,6 @@ snprint_luid(char *str, size_t size, xrt_luid_t *luid)
+ 	}
+ }
+ 
+-static bool
+-is_uuid_set(const xrt_uuid_t *uuid)
+-{
+-	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
+-
+-	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
+-}
+-
+ bool
+ oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
+ {
+@@ -67,19 +59,15 @@ oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
+ 		return false;
+ 	}
+ 
+-	const struct xrt_system_compositor_info *info = &sys->xsysc->info;
+-
+ 	/*
+-	 * Both have to be reported for the question to have an answer. A
+-	 * compositor that fills in neither, or only one, is not telling us that
+-	 * the client belongs elsewhere -- it is telling us nothing, and the
+-	 * historical single device behaviour is what it expects.
++	 * The same predicate the device selection above is written against, so
++	 * there is exactly one answer to "are these two apart" in the state
++	 * tracker. Both UUIDs have to be reported for the question to have an
++	 * answer at all: a compositor that fills in neither, or only one, is not
++	 * telling us that the client belongs elsewhere -- it is telling us
++	 * nothing, and the historical single device behaviour is what it expects.
+ 	 */
+-	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
+-		return false;
+-	}
+-
+-	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
++	return oxr_system_info_splits_client_device(&sys->xsysc->info);
+ }
+ 
+ 
+@@ -649,8 +637,35 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 		                 "Call to vkEnumeratePhysicalDevices returned zero VkPhysicalDevices");
+ 	}
+ 
++	/*
++	 * The question this entry point asks is "which device should a Vulkan
++	 * application render on", so it is answered with the suggestion, and
++	 * never with anything derived from what else the instance enabled. See
++	 * the device selection group in oxr_objects.h for why the enabled
++	 * extension set cannot tell us what a client is going to bind.
++	 */
++	const xrt_uuid_t *suggested_uuid = oxr_system_get_vk_client_device_uuid(sys);
++
+ 	char suggested_uuid_str[UUID_STR_SIZE] = {0};
+-	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), &sys->xsysc->info.client_vk_deviceUUID);
++	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), suggested_uuid);
++
++	/*
++	 * Where the two are apart, say so and name both. A caller that wanted
++	 * the other one -- a desktop compositor checking which GPU the runtime
++	 * composites on, say -- is asking the wrong entry point and this is the
++	 * line that tells it so; xrGetSystemEGLDeviceMND is the one that answers
++	 * with the compositor's device.
++	 */
++	if (oxr_system_info_splits_client_device(&sys->xsysc->info)) {
++		char compositor_uuid_str[UUID_STR_SIZE] = {0};
++		snprint_uuid(compositor_uuid_str, ARRAY_SIZE(compositor_uuid_str),
++		             &sys->xsysc->info.compositor_vk_deviceUUID);
++		oxr_log(log,
++		        "Asked which GPU a Vulkan application should render on, and this runtime renders "
++		        "clients on a GPU of their own.\n\tanswered (suggested to Vulkan clients): "
++		        "%s\n\tthe compositor's own GPU, as xrGetSystemEGLDeviceMND would answer: %s",
++		        suggested_uuid_str, compositor_uuid_str);
++	}
+ 
+ 	/*
+ 	 * Every device this instance can see, accumulated so that not finding
+@@ -700,7 +715,7 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
+ 			}
+ 		}
+ 
+-		if (memcmp(pdidp.deviceUUID, sys->xsysc->info.client_vk_deviceUUID.data, XRT_UUID_SIZE) == 0) {
++		if (memcmp(pdidp.deviceUUID, suggested_uuid->data, XRT_UUID_SIZE) == 0) {
+ 			gpu_index = i;
+ 			if (log_level <= U_LOGGING_DEBUG) {
+ 				oxr_log(log, "Using GPU #%d with uuid %s suggested by runtime", gpu_index, buffer);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0d0789d5e..3b50e4e4c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -34,7 +34,7 @@ if(XRT_HAVE_VULKAN)
+ 	list(APPEND tests tests_comp_client_vulkan tests_uv_to_tangent)
+ endif()
+ if(XRT_FEATURE_OPENXR)
+-	list(APPEND tests tests_input_transform)
++	list(APPEND tests tests_input_transform tests_oxr_client_device)
+ endif()
+ if(XRT_HAVE_OPENGL
+    AND XRT_HAVE_OPENGL_GLX
+@@ -104,6 +104,9 @@ if(XRT_FEATURE_OPENXR)
+ 	target_link_libraries(
+ 		tests_input_transform PRIVATE st_oxr xrt-interfaces xrt-external-openxr
+ 		)
++	target_link_libraries(
++		tests_oxr_client_device PRIVATE st_oxr xrt-interfaces xrt-external-openxr
++		)
+ endif()
+ if(_have_opengl_test)
+ 	target_link_libraries(
+diff --git a/tests/tests_oxr_client_device.cpp b/tests/tests_oxr_client_device.cpp
+new file mode 100644
+index 000000000..ef39ab17c
+--- /dev/null
++++ b/tests/tests_oxr_client_device.cpp
+@@ -0,0 +1,149 @@
++// Copyright 2026, Andrew Gaspar
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Which GPU a client is pointed at, per query.
++ * @author Andrew Gaspar <andrew.gaspar@outlook.com>
++ * @ingroup tests
++ */
++
++#include "catch_amalgamated.hpp"
++
++#include <xrt/xrt_compositor.h>
++#include <xrt/xrt_defines.h>
++
++#include <oxr/oxr_objects.h>
++
++#include <cstring>
++
++
++namespace {
++
++constexpr uint8_t kCompositorByte = 0xa1; // stands in for the iGPU the compositor renders on
++constexpr uint8_t kClientByte = 0xd2;     // stands in for the dGPU a "client-gpu" key names
++
++xrt_uuid_t
++uuid_of(uint8_t byte)
++{
++	xrt_uuid_t uuid = {};
++	std::memset(uuid.data, byte, XRT_UUID_SIZE);
++	return uuid;
++}
++
++//! A cross-device runtime: the two UUIDs are reported and differ.
++xrt_system_compositor_info
++split_info()
++{
++	xrt_system_compositor_info info = {};
++	info.compositor_vk_deviceUUID = uuid_of(kCompositorByte);
++	info.client_vk_deviceUUID = uuid_of(kClientByte);
++	return info;
++}
++
++//! The ordinary runtime: one device, published in both fields.
++xrt_system_compositor_info
++same_device_info()
++{
++	xrt_system_compositor_info info = {};
++	info.compositor_vk_deviceUUID = uuid_of(kCompositorByte);
++	info.client_vk_deviceUUID = uuid_of(kCompositorByte);
++	return info;
++}
++
++bool
++is(const xrt_uuid_t *answer, uint8_t byte)
++{
++	const xrt_uuid_t expected = uuid_of(byte);
++	return std::memcmp(answer->data, expected.data, XRT_UUID_SIZE) == 0;
++}
++
++} // namespace
++
++
++TEST_CASE("oxr_client_device_selection")
++{
++	SECTION("the Vulkan query is answered with the suggested client GPU")
++	{
++		// Byte for byte what stock Monado answers, on every runtime and for
++		// every client. xrizer asserts on exactly this; it must not move.
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK(is(oxr_select_vk_client_device_uuid(&info), kClientByte));
++	}
++
++	SECTION("the EGL query is answered with the compositor's GPU")
++	{
++		// An EGL client renders through the GL client compositor and imports the
++		// compositor's swapchain images by an opaque fd, valid on the exporting
++		// device and no other. There is no second device it could be given.
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kCompositorByte));
++	}
++
++	SECTION("neither answer depends on anything but the two published UUIDs")
++	{
++		/*
++		 * The load-bearing property, and the reason both selectors take an
++		 * xrt_system_compositor_info and nothing else. Deciding from the
++		 * instance's enabled extension set was tried and is undecidable: a
++		 * desktop compositor that binds EGL also enables XR_KHR_vulkan_enable2
++		 * to ask which GPU the runtime uses, and a translation layer that binds
++		 * Vulkan also enables XR_KHR_opengl_enable because it cannot know the
++		 * game's graphics API until the first submit. The sets are symmetric;
++		 * only the query itself says which question is being asked.
++		 *
++		 * A signature cannot be asserted on, so what is checked here is the
++		 * consequence: each query is a pure function of the info, so asking it
++		 * twice about the same runtime cannot answer differently.
++		 */
++		const xrt_system_compositor_info info = split_info();
++
++		CHECK(oxr_select_vk_client_device_uuid(&info) == oxr_select_vk_client_device_uuid(&info));
++		CHECK(oxr_select_gl_client_device_uuid(&info) == oxr_select_gl_client_device_uuid(&info));
++		CHECK(oxr_select_vk_client_device_uuid(&info) != oxr_select_gl_client_device_uuid(&info));
++	}
++
++	SECTION("with one device the two queries answer the same")
++	{
++		// The default path: nothing here may change what a same-device runtime
++		// hands out, whichever query is asking.
++		const xrt_system_compositor_info info = same_device_info();
++
++		CHECK(is(oxr_select_vk_client_device_uuid(&info), kCompositorByte));
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kCompositorByte));
++		CHECK_FALSE(oxr_system_info_splits_client_device(&info));
++	}
++
++	SECTION("a compositor that reports no device of its own is not second-guessed")
++	{
++		// Legacy compositors filled in only the client suggestion. Answering the
++		// EGL query with a zeroed UUID would match no device at all.
++		xrt_system_compositor_info info = {};
++		info.client_vk_deviceUUID = uuid_of(kClientByte);
++
++		CHECK(is(oxr_select_gl_client_device_uuid(&info), kClientByte));
++		CHECK(is(oxr_select_vk_client_device_uuid(&info), kClientByte));
++		CHECK_FALSE(oxr_system_info_splits_client_device(&info));
++	}
++
++	SECTION("a split is only reported when both devices are named and differ")
++	{
++		// The predicate the identity checks in oxr_session.c and
++		// oxr_api_system.c relax on, and the one both "these are apart" log
++		// lines are gated on -- so a runtime that says nothing stays silent.
++		xrt_system_compositor_info compositor_only = {};
++		compositor_only.compositor_vk_deviceUUID = uuid_of(kCompositorByte);
++
++		xrt_system_compositor_info client_only = {};
++		client_only.client_vk_deviceUUID = uuid_of(kClientByte);
++
++		const xrt_system_compositor_info nothing = {};
++		const xrt_system_compositor_info split = split_info();
++
++		CHECK(oxr_system_info_splits_client_device(&split));
++		CHECK_FALSE(oxr_system_info_splits_client_device(&compositor_only));
++		CHECK_FALSE(oxr_system_info_splits_client_device(&client_only));
++		CHECK_FALSE(oxr_system_info_splits_client_device(&nothing));
++	}
++}
+-- 
+2.55.0
+
