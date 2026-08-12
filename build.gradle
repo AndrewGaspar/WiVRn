@@ -115,6 +115,8 @@ android {
         def showImguiDemo = project.hasProperty('wivrn_show_imgui_demo') ? wivrn_show_imgui_demo : 'OFF'
         def showDebugMenu = project.hasProperty('wivrn_show_debug_menu') ? wivrn_show_debug_menu : 'OFF'
         def compressGlb = project.hasProperty('wivrn_compress_glb') ? wivrn_compress_glb : 'OFF'
+        def hypxrRecorderProbe = project.hasProperty('hypxr_recorder_probe') && project.hypxr_recorder_probe == 'ON'
+        resValue "bool", "hypxr_recorder_probe_enabled", hypxrRecorderProbe.toString()
         def fetchcontentBaseDir = project.hasProperty('fetchcontent_base_dir') ? ['-DFETCHCONTENT_BASE_DIR=' + fetchcontent_base_dir] : []
         // Version the client reports, defaults to git describe. Set it to build
         // a client identifying itself as a given release, like the server build
@@ -150,6 +152,10 @@ android {
             }
 
         }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     signingConfigs {
@@ -233,6 +239,9 @@ android {
 
             assets.srcDirs = ['assets', layout.buildDirectory.dir("assets")]
         }
+        test {
+            java.srcDirs = ['client/test/java']
+        }
     }
 
     externalNativeBuild {
@@ -248,4 +257,8 @@ android {
         // It probably works with merge${variant.name.capitalize()}Assets too
         tasks["generate${variant.name.capitalize()}Assets"].dependsOn "externalNativeBuild${variant.name.capitalize()}"
     }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
 }

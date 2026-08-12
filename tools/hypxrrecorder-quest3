@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Development-only Quest 3 truth-probe control. Production hypxrrecorder will
+# use an authenticated WiVRn channel instead of ADB.
+
+package=${HYPXRRECORDER_PACKAGE:-org.meumeu.wivrn.local}
+activity=org.meumeu.wivrn.MainActivity
+output="/sdcard/Android/data/${package}/files/Movies/HypXRRecorder"
+command=${1:-status}
+
+case "$command" in
+    start)
+        adb shell am start -W -n "${package}/${activity}" -a org.meumeu.wivrn.HYPXR_RECORD_START
+        echo "Accept the visible system capture prompt inside the headset."
+        ;;
+    stop)
+        adb shell am start -W -n "${package}/${activity}" -a org.meumeu.wivrn.HYPXR_RECORD_STOP
+        ;;
+    status)
+        adb shell am start -W -n "${package}/${activity}" -a org.meumeu.wivrn.HYPXR_RECORD_STATUS
+        adb shell cat "${output}/status.json"
+        ;;
+    pull)
+        destination=${2:-./HypXRRecorder}
+        mkdir -p "$destination"
+        adb pull "${output}/." "$destination/"
+        ;;
+    logcat)
+        exec adb logcat -s HypxrRecorder
+        ;;
+    *)
+        echo "usage: $0 {start|stop|status|pull [directory]|logcat}" >&2
+        exit 2
+        ;;
+esac

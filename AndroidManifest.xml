@@ -34,6 +34,8 @@
 
     <!-- Required for WiFi locking, see https://developer.android.com/reference/android/net/wifi/WifiManager.WifiLock -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Allow starting the application even without controllers -->
     <uses-feature android:name="oculus.software.handtracking" android:required="false" />
@@ -98,6 +100,13 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_wivrn_launcher">
 
+        <service
+            android:name="org.meumeu.wivrn.HypxrRecorderService"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            tools:ignore="MissingClass" />
+
         <profileable android:shell="true" />
 
         <!-- https://developer.android.com/develop/xr/get-started#uses-native-library_openxr -->
@@ -143,7 +152,7 @@
             android:resizeableActivity="false"
             android:screenOrientation="landscape"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
-            tools:ignore="NonResizeableActivity">
+            tools:ignore="MissingClass,NonResizeableActivity">
 
             <!-- Tell NativeActivity the name of the .so -->
             <meta-data
