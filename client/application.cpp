@@ -1433,7 +1433,7 @@ std::pair<XrAction, XrActionType> application::get_action(std::string_view reque
 }
 
 #ifdef __ANDROID__
-extern "C" __attribute__((visibility("default"))) void Java_org_meumeu_wivrn_MainActivity_nativeOnNewIntent(JNIEnv * env, jobject instance, jobject intent_obj)
+extern "C" __attribute__((visibility("default"))) void Java_org_meumeu_wivrn_MainActivity_onNewIntent(JNIEnv * env, jobject instance, jobject intent_obj)
 {
 	jni::jni_thread::setup_thread(env);
 	jni::object<"android/content/Intent"> intent{intent_obj};
@@ -1520,14 +1520,18 @@ application::application(application_info info) :
 			// application thread from onCreate(). The application thread
 			// then calls android_main().
 			case APP_CMD_START:
+				spdlog::info("[android-lifecycle] APP_CMD_START");
 				break;
 			case APP_CMD_RESUME:
+				spdlog::info("[android-lifecycle] APP_CMD_RESUME");
 				static_cast<application *>(app->userData)->resumed = true;
 				break;
 			case APP_CMD_PAUSE:
+				spdlog::info("[android-lifecycle] APP_CMD_PAUSE");
 				static_cast<application *>(app->userData)->resumed = false;
 				break;
 			case APP_CMD_STOP:
+				spdlog::info("[android-lifecycle] APP_CMD_STOP");
 				break;
 			case APP_CMD_DESTROY:
 				static_cast<application *>(app->userData)->native_window = nullptr;

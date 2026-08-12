@@ -1,0 +1,81 @@
+package org.meumeu.wivrn;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.os.Bundle;
+import android.util.Log;
+
+public final class HypxrRecorderConsentActivity extends Activity
+{
+	private static final String TAG = "HypxrRecorder";
+	private boolean requested;
+
+	@Override
+	protected void onCreate(Bundle savedInstanceState)
+	{
+		super.onCreate(savedInstanceState);
+		Log.i(TAG, "consent activity onCreate");
+		if (!HypxrRecorderController.enabled(this))
+		{
+			finish();
+			return;
+		}
+		if (savedInstanceState != null)
+		{
+			// Android preserves startActivityForResult routing across Activity
+			// recreation. Wait for that result; never create a second consent token.
+			requested = true;
+			Log.i(TAG, "consent activity recreated; awaiting existing request result");
+			return;
+		}
+		requested = HypxrRecorderController.requestConsent(this);
+		if (!requested)
+			finish();
+	}
+
+	@Override
+	protected void onActivityResult(int requestCode, int resultCode, Intent data)
+	{
+		super.onActivityResult(requestCode, resultCode, data);
+		Log.i(TAG, "consent activity result request=" + requestCode + " result=" + resultCode);
+		if (HypxrRecorderController.handleActivityResult(this, requestCode, resultCode, data))
+			finish();
+		else
+			Log.w(TAG, "ignoring unrelated activity result request=" + requestCode);
+	}
+
+	@Override
+	protected void onResume()
+	{
+		super.onResume();
+		Log.i(TAG, "consent activity onResume requested=" + requested);
+	}
+
+	@Override
+	protected void onPause()
+	{
+		Log.i(TAG, "consent activity onPause requested=" + requested);
+		super.onPause();
+	}
+
+	@Override
+	protected void onStop()
+	{
+		Log.i(TAG, "consent activity onStop requested=" + requested);
+		super.onStop();
+	}
+
+	@Override
+	protected void onDestroy()
+	{
+		Log.i(TAG, "consent activity onDestroy finishing=" + isFinishing());
+		super.onDestroy();
+	}
+
+	@Override
+	public void onWindowFocusChanged(boolean hasFocus)
+	{
+		super.onWindowFocusChanged(hasFocus);
+		Log.i(TAG, "consent activity window focus=" + hasFocus);
+	}
+}

@@ -49,14 +49,18 @@ public final class HypxrRecorderService extends Service
 	private static final String TAG = "HypxrRecorder";
 	private static final String CHANNEL = "hypxr-recorder";
 	private static final int NOTIFICATION_ID = 0x4852;
-	private static final int FRAME_RATE = 60;
-	private static final int BIT_RATE = 16_000_000;
+	private static final long WATCHDOG_INTERVAL_MS = 1000;
+	private static final long WATCHDOG_TIMEOUT_MS = 8000;
 
 	private final AtomicBoolean stopping = new AtomicBoolean();
+	private final HypxrOnce finishGate = new HypxrOnce();
+	private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
+	private final HypxrRecorderProgress progress = new HypxrRecorderProgress();
 	private MediaProjection projection;
 	private MediaProjection.Callback projectionCallback;
 	private HypxrCallbackRegistration callbackRegistration;
 	private VirtualDisplay display;
+	private VirtualDisplay.Callback displayCallback;
 	private MediaCodec codec;
 	private MediaMuxer muxer;
 	private Surface inputSurface;
@@ -67,9 +71,33 @@ public final class HypxrRecorderService extends Service
 	private int width;
 	private int height;
 	private int density;
+	private int sourceWidth;
+	private int sourceHeight;
+	private int frameRate;
+	private int bitRate;
 	private long startedAtMs;
-	private long sampleCount;
+	private boolean watchdogTriggered;
+	private long displayPauseCount;
+	private long displayResumeCount;
 	private volatile String stopReason = "user";
+	private final Runnable progressWatchdog = new Runnable()
+	{
+		@Override
+		public void run()
+		{
+			if (stopping.get())
+				return;
+			long nowMs = SystemClock.elapsedRealtime();
+			if (progress.stalled(nowMs, WATCHDOG_TIMEOUT_MS))
+			{
+				watchdogTriggered = true;
+				Log.e(TAG, "capture made no encoded-frame progress for " + WATCHDOG_TIMEOUT_MS + "ms; stopping");
+				requestStop("watchdog-no-encoded-frame-progress");
+				return;
+			}
+			watchdogHandler.postDelayed(this, WATCHDOG_INTERVAL_MS);
+		}
+	};
 
 	@Override
 	public IBinder onBind(Intent intent)
@@ -127,11 +155,17 @@ public final class HypxrRecorderService extends Service
 		DisplayMetrics metrics = new DisplayMetrics();
 		WindowManager windowManager = (WindowManager)getSystemService(Context.WINDOW_SERVICE);
 		windowManager.getDefaultDisplay().getRealMetrics(metrics);
-		width = metrics.widthPixels & ~1;
-		height = metrics.heightPixels & ~1;
+		sourceWidth = metrics.widthPixels;
+		sourceHeight = metrics.heightPixels;
+		HypxrCaptureGeometry geometry = HypxrCaptureGeometry.fitWidth(sourceWidth, sourceHeight,
+			getResources().getInteger(R.integer.hypxr_recorder_max_width));
+		width = geometry.width;
+		height = geometry.height;
 		density = metrics.densityDpi;
-		if (width <= 0 || height <= 0)
-			throw new IOException("invalid display dimensions " + width + "x" + height);
+		frameRate = getResources().getInteger(R.integer.hypxr_recorder_frame_rate);
+		bitRate = getResources().getInteger(R.integer.hypxr_recorder_bit_rate);
+		if (frameRate <= 0 || bitRate <= 0)
+			throw new IOException("invalid capture rate " + frameRate + "fps/" + bitRate + "bps");
 
 		File base = getExternalFilesDir(Environment.DIRECTORY_MOVIES);
 		if (base == null)
@@ -157,8 +191,8 @@ public final class HypxrRecorderService extends Service
 
 		MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
 		format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-		format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
-		format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+		format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
+		format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
 		format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 		codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
 		codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -166,20 +200,45 @@ public final class HypxrRecorderService extends Service
 		muxer = new MediaMuxer(files.partial.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
 		codec.start();
 
+		displayCallback = new VirtualDisplay.Callback()
+		{
+			@Override
+			public void onPaused()
+			{
+				displayPauseCount++;
+				Log.w(TAG, "capture virtual display paused");
+			}
+
+			@Override
+			public void onResumed()
+			{
+				displayResumeCount++;
+				Log.i(TAG, "capture virtual display resumed");
+			}
+
+			@Override
+			public void onStopped()
+			{
+				Log.w(TAG, "capture virtual display stopped");
+			}
+		};
 		display = projection.createVirtualDisplay("HypXR Recorder", width, height, density,
-			DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, null, null);
+			DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, displayCallback, watchdogHandler);
 		if (display == null)
 			throw new IOException("MediaProjection did not create a virtual display");
 
 		startedAtMs = SystemClock.elapsedRealtime();
+		progress.start(startedAtMs);
 		if (!HypxrRecorderController.STATE.recordingStarted())
 			throw new IllegalStateException("recorder state changed during setup");
 		writeStatus(this, HypxrRecorderController.STATE, files);
 		startForeground(NOTIFICATION_ID, notification("Recording " + width + "x" + height));
-		Log.i(TAG, "recording started: " + files.partial + ", " + width + "x" + height + "@" + FRAME_RATE + " AVC");
+		Log.i(TAG, "recording started: " + files.partial + ", source=" + sourceWidth + "x" + sourceHeight +
+			" capture=" + width + "x" + height + "@" + frameRate + " AVC " + bitRate + "bps");
 
 		drainThread = new Thread(this::drainEncoder, "hypxr-recorder-drain");
 		drainThread.start();
+		watchdogHandler.postDelayed(progressWatchdog, WATCHDOG_INTERVAL_MS);
 	}
 
 	private void drainEncoder()
@@ -214,7 +273,7 @@ public final class HypxrRecorderService extends Service
 						output.position(info.offset);
 						output.limit(info.offset + info.size);
 						muxer.writeSampleData(trackIndex, output, info);
-						sampleCount++;
+						progress.sample(SystemClock.elapsedRealtime());
 					}
 					codec.releaseOutputBuffer(index, false);
 					if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
@@ -242,11 +301,26 @@ public final class HypxrRecorderService extends Service
 
 	private synchronized void finishCapture(Exception failure)
 	{
+		if (!finishGate.enter())
+			return;
+		stopping.set(true);
+		watchdogHandler.removeCallbacks(progressWatchdog);
+		boolean producedTrack = muxerStarted;
 		long elapsedMs = startedAtMs == 0 ? 0 : SystemClock.elapsedRealtime() - startedAtMs;
 		if (display != null)
 		{
-			display.release();
+			try
+			{
+				display.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "virtual display release failed", e);
+				if (failure == null)
+					failure = e;
+			}
 			display = null;
+			displayCallback = null;
 		}
 		if (projection != null)
 		{
@@ -260,7 +334,16 @@ public final class HypxrRecorderService extends Service
 				callbackRegistration = null;
 				projectionCallback = null;
 			}
-			saved.stop();
+			try
+			{
+				saved.stop();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "projection stop failed", e);
+				if (failure == null)
+					failure = e;
+			}
 		}
 		if (codec != null)
 		{
@@ -272,12 +355,30 @@ public final class HypxrRecorderService extends Service
 			{
 				Log.w(TAG, "codec stop failed", e);
 			}
-			codec.release();
+			try
+			{
+				codec.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "codec release failed", e);
+				if (failure == null)
+					failure = e;
+			}
 			codec = null;
 		}
 		if (inputSurface != null)
 		{
-			inputSurface.release();
+			try
+			{
+				inputSurface.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "input surface release failed", e);
+				if (failure == null)
+					failure = e;
+			}
 			inputSurface = null;
 		}
 		if (muxer != null)
@@ -292,11 +393,21 @@ public final class HypxrRecorderService extends Service
 				if (failure == null)
 					failure = e;
 			}
-			muxer.release();
+			try
+			{
+				muxer.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "muxer release failed", e);
+				if (failure == null)
+					failure = e;
+			}
 			muxer = null;
 		}
+		muxerStarted = false;
 
-		if (failure == null && muxerStarted && files != null)
+		if (failure == null && producedTrack && files != null)
 		{
 			try
 			{
@@ -355,10 +466,13 @@ public final class HypxrRecorderService extends Service
 	{
 		if (files == null)
 			return;
-		double cadence = elapsedMs <= 0 ? 0 : sampleCount * 1000.0 / elapsedMs;
+		long samples = progress.sampleCount();
+		double cadence = elapsedMs <= 0 ? 0 : samples * 1000.0 / elapsedMs;
 		String json = String.format(Locale.ROOT,
-			"{\n  \"backend\": \"android-mediaprojection\",\n  \"codec\": \"video/avc\",\n  \"width\": %d,\n  \"height\": %d,\n  \"density_dpi\": %d,\n  \"requested_fps\": %d,\n  \"samples\": %d,\n  \"elapsed_ms\": %d,\n  \"measured_fps\": %.3f,\n  \"audio\": false,\n  \"stop_reason\": \"%s\",\n  \"error\": %s\n}\n",
-			width, height, density, FRAME_RATE, sampleCount, elapsedMs, cadence, jsonEscape(stopReason),
+			"{\n  \"backend\": \"android-mediaprojection\",\n  \"codec\": \"video/avc\",\n  \"source_width\": %d,\n  \"source_height\": %d,\n  \"width\": %d,\n  \"height\": %d,\n  \"density_dpi\": %d,\n  \"requested_fps\": %d,\n  \"requested_bit_rate\": %d,\n  \"samples\": %d,\n  \"elapsed_ms\": %d,\n  \"measured_fps\": %.3f,\n  \"first_sample_delay_ms\": %d,\n  \"last_sample_elapsed_ms\": %d,\n  \"maximum_sample_gap_ms\": %d,\n  \"watchdog_triggered\": %s,\n  \"virtual_display_pauses\": %d,\n  \"virtual_display_resumes\": %d,\n  \"audio\": false,\n  \"stop_reason\": \"%s\",\n  \"error\": %s\n}\n",
+			sourceWidth, sourceHeight, width, height, density, frameRate, bitRate, samples, elapsedMs, cadence,
+			progress.firstSampleDelayMs(), progress.lastSampleElapsedMs(), progress.maximumGapMs(),
+			watchdogTriggered ? "true" : "false", displayPauseCount, displayResumeCount, jsonEscape(stopReason),
 			error == null ? "null" : "\"" + jsonEscape(error) + "\"");
 		writeFile(files.metadata, json);
 	}

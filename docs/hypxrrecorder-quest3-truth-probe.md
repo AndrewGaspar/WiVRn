@@ -16,6 +16,18 @@ Build the customized client with the probe explicitly enabled:
 ./gradlew assembleReleaseDebuggable -Phypxr_recorder_probe=ON
 ```
 
+The guarded defaults are 1920 pixels wide (aspect-preserving), 30 fps, and
+8 Mbit/s. They deliberately avoid asking the Quest to encode its full
+4128x2208 system-capture surface at 60 fps while WiVRn is also decoding and
+compositing. Development overrides are available for characterization:
+
+```sh
+./gradlew assembleReleaseDebuggable -Phypxr_recorder_probe=ON \
+    -Phypxr_recorder_max_width=2560 \
+    -Phypxr_recorder_frame_rate=60 \
+    -Phypxr_recorder_bit_rate=16000000
+```
+
 Do not install it unattended. Installing replaces the running WiVRn client and
 the system consent flow must be accepted in the headset.
 
@@ -25,14 +37,33 @@ For the default local application ID:
 
 ```sh
 package=org.meumeu.wivrn.local
-activity=org.meumeu.wivrn.MainActivity
+consent_activity=org.meumeu.wivrn.HypxrRecorderConsentActivity
+command_receiver=org.meumeu.wivrn.HypxrRecorderCommandReceiver
+output=/sdcard/Android/data/$package/files/Movies/HypXRRecorder
 
-adb shell am start -n "$package/$activity" -a org.meumeu.wivrn.HYPXR_RECORD_START
+adb shell am start -n "$package/$consent_activity"
 # Accept the visible system capture prompt in the headset.
 
-adb shell am start -n "$package/$activity" -a org.meumeu.wivrn.HYPXR_RECORD_STATUS
-adb shell am start -n "$package/$activity" -a org.meumeu.wivrn.HYPXR_RECORD_STOP
+adb shell cat "$output/status.json"
+adb shell am broadcast -n "$package/$command_receiver" \
+    -a org.meumeu.wivrn.HYPXR_RECORD_STOP
 ```
+
+Recorder commands must never be delivered to `MainActivity`. It is the live
+immersive `NativeActivity`; foregrounding its `singleTask` instance changes
+Quest OpenXR focus/visibility and can make host overlays stop presenting.
+Only the unavoidable system-consent step uses a dedicated short-lived
+Activity. Status is a file read and stop is an explicit receiver command, so
+neither operation foregrounds an Activity. Both exported development-control
+components require Android's signature-level `DUMP` permission, which the ADB
+shell holds but ordinary installed applications do not.
+
+The consent Activity, command receiver, foreground service, codec, and encoder
+drain all run in the package-private `:hypxrrecorder` process. They share the
+probe state with one another but do not allocate or execute lifecycle work on
+the immersive WiVRn client's process or Android main thread. A future product
+version should still use a standalone companion APK so WiVRn's package-level
+VR/XR metadata cannot affect recorder-control components.
 
 The development-only wrapper runs the same commands:
 
@@ -63,8 +94,14 @@ Pull them after stopping:
 adb pull /sdcard/Android/data/org.meumeu.wivrn.local/files/Movies/HypXRRecorder/ ./HypXRRecorder/
 ```
 
-The sidecar reports actual display dimensions/density, AVC, requested cadence,
-encoded sample count, measured cadence, elapsed time, and stop/error reason.
+The sidecar reports source and capture dimensions/density, AVC, requested
+cadence/bit rate, encoded sample count, measured cadence, first/last-frame and
+maximum-gap timing, virtual-display pause/resume counts, watchdog state,
+elapsed time, and stop/error reason. An eight-second encoded-frame progress
+watchdog finalizes the recording instead of leaving a silently wedged capture.
+This watchdog proves only that MediaCodec is producing samples. It cannot
+detect stale source pixels or packed-SBS escaping HypXRland's per-eye path; the
+host invariants below remain mandatory.
 The implementation keeps the `.partial` name until the muxer stops cleanly and
 then renames it to `.mp4`.
 
@@ -82,10 +119,25 @@ Test every row on the target Quest 3 and record the Horizon OS version.
 | Horizon system UI | Open Quick Settings while recording | Record which system layers are included/redacted |
 | Eye/crop/FOV | Use asymmetric per-eye markers and edge markers | Identify eye choice, crop, aspect ratio, and approximate FOV |
 | Secure content | Display known protected video/UI | Protected pixels remain redacted; recording continues safely |
-| Consent focus | Start during an active WiVRn stream | Note pause/focus events and confirm stream/session survives |
+| Consent focus | Start during an active WiVRn stream | Correlate `HypxrRecorder` consent lifecycle, `[android-lifecycle] APP_CMD_*`, client `Session state changed`, and host WiVRn session/wear logs; confirm stereo and live frames recover before recording continues |
 | Projection revoke | Revoke capture using Horizon UI | Clean `.mp4`, `projection-revoked` reason, WiVRn survives |
 | 72/90/120 Hz | Repeat at each supported headset refresh rate | Sidecar cadence and duplication/drop behavior documented |
 | Ten-minute stability | Record motion and audio-disabled stream for 10 minutes | Valid MP4, bounded stop, no XR/session loss or thermal failure |
+
+For the consent-focus row, instrument and assert the HypXRland stereo contract
+before opening consent, while focus is displaced, immediately after focus is
+restored, and after stopping the recorder:
+
+- `stereoProducer=depth` and `stereo=sbs` remain attached to the XR monitor;
+- two eye quads are submitted;
+- each quad's `XrSwapchainSubImage.imageRect` covers exactly one half-width SBS
+  pane, never the full packed surface;
+- monitor damage continues to advance after focus returns.
+
+A capture showing both packed eye panes compressed into one logical monitor is
+a failure even when tracking and passthrough continue. That symptom means the
+raw SBS producer surface escaped the per-eye sub-image path; it is not a generic
+Quest eye swap or binocular-display failure.
 
 Also inspect whether the capture is an undistorted monoscopic casting view or a
 lens/eye surface. A pass must not be described as an exact retinal capture
@@ -95,8 +147,8 @@ unless the recorded geometry demonstrates that.
 
 - AVC video only; audio is deliberately disabled.
 - Recording stays local until explicitly pulled with ADB.
-- The requested encoder cadence is 60 fps. The sidecar's measured cadence is
-  authoritative for this probe.
+- The guarded requested encoder cadence is 30 fps at an aspect-preserving
+  maximum width of 1920 pixels. The sidecar's measured cadence is authoritative.
 - A process or device crash intentionally leaves `.mp4.partial`; it may not be
   playable because MP4 finalization did not complete.
 - Production control, authenticated transfer/resume, desktop notifications,

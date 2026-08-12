@@ -117,6 +117,9 @@ android {
         def compressGlb = project.hasProperty('wivrn_compress_glb') ? wivrn_compress_glb : 'OFF'
         def hypxrRecorderProbe = project.hasProperty('hypxr_recorder_probe') && project.hypxr_recorder_probe == 'ON'
         resValue "bool", "hypxr_recorder_probe_enabled", hypxrRecorderProbe.toString()
+        resValue "integer", "hypxr_recorder_max_width", project.hasProperty('hypxr_recorder_max_width') ? hypxr_recorder_max_width : '1920'
+        resValue "integer", "hypxr_recorder_frame_rate", project.hasProperty('hypxr_recorder_frame_rate') ? hypxr_recorder_frame_rate : '30'
+        resValue "integer", "hypxr_recorder_bit_rate", project.hasProperty('hypxr_recorder_bit_rate') ? hypxr_recorder_bit_rate : '8000000'
         def fetchcontentBaseDir = project.hasProperty('fetchcontent_base_dir') ? ['-DFETCHCONTENT_BASE_DIR=' + fetchcontent_base_dir] : []
         // Version the client reports, defaults to git describe. Set it to build
         // a client identifying itself as a given release, like the server build

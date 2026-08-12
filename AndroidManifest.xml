@@ -105,7 +105,31 @@
             android:enabled="@bool/hypxr_recorder_probe_enabled"
             android:exported="false"
             android:foregroundServiceType="mediaProjection"
+            android:process=":hypxrrecorder"
             tools:ignore="MissingClass" />
+
+        <!-- Development-only MediaProjection controls. Keep these separate from the
+             immersive NativeActivity: delivering recorder commands to MainActivity
+             changes the Quest OpenXR session's focus/visibility state. -->
+        <activity
+            android:name="org.meumeu.wivrn.HypxrRecorderConsentActivity"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnTaskLaunch="true"
+            android:permission="android.permission.DUMP"
+            android:process=":hypxrrecorder"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            tools:ignore="MissingClass" />
+
+        <receiver
+            android:name="org.meumeu.wivrn.HypxrRecorderCommandReceiver"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:process=":hypxrrecorder"
+            tools:ignore="ExportedReceiver,MissingClass" />
 
         <profileable android:shell="true" />
 

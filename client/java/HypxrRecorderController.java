@@ -25,34 +25,12 @@ final class HypxrRecorderController
 		return context.getResources().getBoolean(R.bool.hypxr_recorder_probe_enabled);
 	}
 
-	static void handleIntent(Activity activity, Intent intent)
-	{
-		if (intent == null || intent.getAction() == null)
-			return;
-		String action = intent.getAction();
-		if (!action.startsWith("org.meumeu.wivrn.HYPXR_RECORD_"))
-			return;
-		// Do not replay a developer command if Android recreates the Activity.
-		intent.setAction(null);
-		if (!enabled(activity))
-		{
-			report(activity, "hypxrrecorder probe is disabled in this build");
-			return;
-		}
-		if (ACTION_START.equals(action))
-			requestConsent(activity);
-		else if (ACTION_STOP.equals(action))
-			stop(activity, "user");
-		else if (ACTION_STATUS.equals(action))
-			report(activity, status());
-	}
-
-	private static void requestConsent(Activity activity)
+	static boolean requestConsent(Activity activity)
 	{
 		if (!STATE.requestStart())
 		{
 			report(activity, "start ignored: " + status());
-			return;
+			return false;
 		}
 		HypxrRecorderService.writeStatus(activity, STATE, null);
 		MediaProjectionManager manager = (MediaProjectionManager)activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -66,7 +44,9 @@ final class HypxrRecorderController
 			STATE.stopped("consent UI failed: " + e);
 			HypxrRecorderService.writeStatus(activity, STATE, null);
 			Log.e(TAG, "cannot show capture consent", e);
+			return false;
 		}
+		return true;
 	}
 
 	static boolean handleActivityResult(Activity activity, int requestCode, int resultCode, Intent data)
