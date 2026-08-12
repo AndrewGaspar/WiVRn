@@ -1,0 +1,401 @@
+From 20f3485b2bbf3a96908adaa7d1b37b3180332bc4 Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Wed, 12 Aug 2026 12:28:00 -0600
+Subject: [PATCH] c/client: match local D32S8 import metadata
+
+Allocate split-GPU client-local D32S8 images with the complete capability tuple
+expected by D3D11/DXVK imports, while preserving external-memory checks for
+compositor-owned swapchains. Add focused contract helpers and regression
+coverage.
+
+Co-Authored-By: Codex GPT-5.6 Sol <noreply@openai.com>
+---
+diff --git a/src/xrt/auxiliary/vk/vk_compositor_flags.c b/src/xrt/auxiliary/vk/vk_compositor_flags.c
+index 2c1b2c1c1..ce1c62666 100644
+--- a/src/xrt/auxiliary/vk/vk_compositor_flags.c
++++ b/src/xrt/auxiliary/vk/vk_compositor_flags.c
+@@ -348,6 +348,73 @@ has_ahardware_buffer_format_conversion(VkFormat format)
+ }
+ #endif
+ 
++static VkImageCreateFlags
++get_image_create_flags(enum xrt_swapchain_create_flags create, enum xrt_swapchain_usage_bits xbits)
++{
++	VkImageCreateFlags flags = 0;
++	if ((xbits & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0) {
++		flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++	}
++	if ((create & XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT) != 0) {
++		flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
++	}
++	return flags;
++}
++
++static bool
++get_image_format_query(struct vk_bundle *vk,
++                       VkFormat format,
++                       enum xrt_swapchain_create_flags create,
++                       enum xrt_swapchain_usage_bits xbits,
++                       VkPhysicalDeviceImageFormatInfo2 *out_format_info)
++{
++	VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, format, xbits);
++	if (usage == 0) {
++		VK_DEBUG(vk, "Format '%s' has no supported image usage for swapchain bits 0x%x!",
++		         vk_format_string(format), xbits);
++		return false;
++	}
++
++	*out_format_info = (VkPhysicalDeviceImageFormatInfo2){
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++	    .format = format,
++	    .type = VK_IMAGE_TYPE_2D,
++	    .tiling = VK_IMAGE_TILING_OPTIMAL,
++	    .usage = usage,
++	    .flags = get_image_create_flags(create, xbits),
++	};
++	return true;
++}
++
++bool
++vk_csci_is_local_image_format_supported(struct vk_bundle *vk,
++                                        VkFormat format,
++                                        enum xrt_swapchain_create_flags create,
++                                        enum xrt_swapchain_usage_bits xbits)
++{
++	VkPhysicalDeviceImageFormatInfo2 format_info;
++	if (!get_image_format_query(vk, format, create, xbits, &format_info)) {
++		return false;
++	}
++
++	VkImageFormatProperties2 format_properties = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++	};
++	VkResult ret =
++	    vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &format_info, &format_properties);
++	if (ret == VK_ERROR_FORMAT_NOT_SUPPORTED) {
++		VK_DEBUG(vk, "Format '%s' as a local optimal image is not supported!", vk_format_string(format));
++		return false;
++	}
++	if (ret != VK_SUCCESS) {
++		VK_ERROR(vk, "vkGetPhysicalDeviceImageFormatProperties2: %s for local format '%s'",
++		         vk_result_string(ret), vk_format_string(format));
++		return false;
++	}
++
++	return true;
++}
++
+ bool
+ vk_csci_is_format_supported(struct vk_bundle *vk,
+                             VkFormat format,
+@@ -357,7 +424,6 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
+ 	/*
+ 	 * First check if the format is supported at all.
+ 	 */
+-	(void)create;
+ #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
+ 	if (!has_ahardware_buffer_format_conversion(format)) {
+ 		VK_DEBUG(vk, "Format '%s' does not map to a AHardwareBuffer format!", vk_format_string(format));
+@@ -400,7 +466,10 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
+ 	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, NULL);
+ 	VkResult ret;
+ 
+-	VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, format, xbits);
++	VkPhysicalDeviceImageFormatInfo2 format_info;
++	if (!get_image_format_query(vk, format, create, xbits, &format_info)) {
++		return false;
++	}
+ 
+ 	// In->pNext
+ 	VkPhysicalDeviceExternalImageFormatInfo external_image_format_info = {
+@@ -409,14 +478,7 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
+ 	};
+ 
+ 	// In
+-	VkPhysicalDeviceImageFormatInfo2 format_info = {
+-	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+-	    .pNext = &external_image_format_info,
+-	    .format = format,
+-	    .type = VK_IMAGE_TYPE_2D,
+-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+-	    .usage = usage,
+-	};
++	format_info.pNext = &external_image_format_info;
+ 
+ 	// Out->pNext
+ 	VkExternalImageFormatProperties external_format_properties = {
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index 19541f93a..1a971da88 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -1491,6 +1491,17 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
+                             enum xrt_swapchain_create_flags create,
+                             enum xrt_swapchain_usage_bits xbits);
+ 
++/*!
++ * Verify whether an ordinary device-local optimal image supports a format,
++ * create flags, and usage tuple. Unlike vk_csci_is_format_supported, this does
++ * not require external-memory import or export support.
++ */
++bool
++vk_csci_is_local_image_format_supported(struct vk_bundle *vk,
++                                        VkFormat format,
++                                        enum xrt_swapchain_create_flags create,
++                                        enum xrt_swapchain_usage_bits xbits);
++
+ /*
+  *
+  * Sync objects, in the vk_sync_objects.c file.
+diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.c b/src/xrt/auxiliary/vk/vk_image_allocator.c
+index 2391dfac9..8b1b94216 100644
+--- a/src/xrt/auxiliary/vk/vk_image_allocator.c
++++ b/src/xrt/auxiliary/vk/vk_image_allocator.c
+@@ -213,7 +213,10 @@ static void
+ destroy_image(struct vk_bundle *vk, struct vk_image *image);
+ 
+ static VkResult
+-create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, struct vk_image *out_image)
++create_image(struct vk_bundle *vk,
++             const struct xrt_swapchain_create_info *info,
++             bool exportable,
++             struct vk_image *out_image)
+ {
+ 	U_ZERO(out_image);
+ 
+@@ -310,7 +313,9 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	    .handleTypes = memory_handle_type,
+ 	    .pNext = next_chain,
+ 	};
+-	CHAIN(external_memory_image_create_info);
++	if (exportable) {
++		CHAIN(external_memory_image_create_info);
++	}
+ 
+ 	// Format list helper needed for the below.
+ 	struct format_list_helper flh = XRT_STRUCT_INIT;
+@@ -511,7 +516,9 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
+ 	    .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR,
+ 	    .handleTypes = memory_handle_type,
+ 	};
+-	CHAIN(export_alloc_info);
++	if (exportable) {
++		CHAIN(export_alloc_info);
++	}
+ 
+ 	ret = vk_alloc_and_bind_image_memory(   //
+ 	    vk,                                 // vk_bundle
+@@ -580,7 +587,7 @@ vk_ic_allocate(struct vk_bundle *vk,
+ 
+ 	size_t i = 0;
+ 	for (; i < image_count; i++) {
+-		ret = create_image(vk, xscci, &out_vkic->images[i]);
++		ret = create_image(vk, xscci, true, &out_vkic->images[i]);
+ 		VK_CHK_ONLY_PRINT(ret, "create_image");
+ 		if (ret != VK_SUCCESS) {
+ 			break;
+@@ -610,6 +617,39 @@ vk_ic_allocate(struct vk_bundle *vk,
+ 	return ret;
+ }
+ 
++VkResult
++vk_ic_allocate_local(struct vk_bundle *vk,
++                     const struct xrt_swapchain_create_info *xscci,
++                     uint32_t image_count,
++                     struct vk_image_collection *out_vkic)
++{
++	VkResult ret = VK_SUCCESS;
++	if (image_count > ARRAY_SIZE(out_vkic->images)) {
++		U_LOG_E("Too many images for local vk_image_collection");
++		return VK_ERROR_OUT_OF_HOST_MEMORY;
++	}
++
++	size_t i = 0;
++	for (; i < image_count; i++) {
++		ret = create_image(vk, xscci, false, &out_vkic->images[i]);
++		if (ret != VK_SUCCESS) {
++			break;
++		}
++	}
++
++	out_vkic->image_count = image_count;
++	out_vkic->info = *xscci;
++	if (ret == VK_SUCCESS) {
++		return ret;
++	}
++
++	while (i > 0) {
++		destroy_image(vk, &out_vkic->images[--i]);
++	}
++	U_ZERO(out_vkic);
++	return ret;
++}
++
+ /*!
+  * Imports and set images from the given FDs.
+  */
+diff --git a/src/xrt/auxiliary/vk/vk_image_allocator.h b/src/xrt/auxiliary/vk/vk_image_allocator.h
+index f155d15c3..73aa6356f 100644
+--- a/src/xrt/auxiliary/vk/vk_image_allocator.h
++++ b/src/xrt/auxiliary/vk/vk_image_allocator.h
+@@ -68,6 +68,16 @@ vk_ic_allocate(struct vk_bundle *vk,
+                uint32_t image_count,
+                struct vk_image_collection *out_vkic);
+ 
++/*!
++ * Allocates ordinary device-local images without external-memory create or
++ * export metadata.
++ */
++VkResult
++vk_ic_allocate_local(struct vk_bundle *vk,
++                     const struct xrt_swapchain_create_info *xscci,
++                     uint32_t image_count,
++                     struct vk_image_collection *out_vkic);
++
+ /*!
+  * Imports and set images from the given FDs.
+  */
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index c3bf85900..3b3fb3a5f 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -671,6 +671,29 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
+ #define CLIENT_LOCAL_DEPTH_FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
+ #define CLIENT_LOCAL_DEPTH_BACKING_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+ 
++enum xrt_swapchain_usage_bits
++client_vk_local_depth_required_usage(void)
++{
++	return XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC |
++	       XRT_SWAPCHAIN_USAGE_TRANSFER_DST | XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT;
++}
++
++bool
++client_vk_is_local_depth_format_supported(struct vk_bundle *vk)
++{
++	return vk_csci_is_local_image_format_supported(vk, CLIENT_LOCAL_DEPTH_FORMAT, 0,
++	                                               client_vk_local_depth_required_usage());
++}
++
++void
++client_vk_prepare_local_depth_create_info(const struct xrt_swapchain_create_info *info,
++                                          const struct xrt_swapchain_create_properties *xsccp,
++                                          struct xrt_swapchain_create_info *out_info)
++{
++	*out_info = *info;
++	out_info->bits |= xsccp->extra_bits | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC | XRT_SWAPCHAIN_USAGE_TRANSFER_DST;
++}
++
+ static bool
+ is_client_local_depth(const struct client_vk_compositor *c, const struct xrt_swapchain_create_info *info)
+ {
+@@ -709,9 +732,8 @@ native_compositor_has_format(const struct client_vk_compositor *c, VkFormat form
+ static bool
+ client_local_depth_supported(struct client_vk_compositor *c)
+ {
+-	const enum xrt_swapchain_usage_bits bits = XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED;
+ 	return c->cross_device && native_compositor_has_format(c, CLIENT_LOCAL_DEPTH_BACKING_FORMAT) &&
+-	       vk_csci_is_format_supported(&c->vk, CLIENT_LOCAL_DEPTH_FORMAT, 0, bits);
++	       client_vk_is_local_depth_format_supported(&c->vk);
+ }
+ 
+ static xrt_result_t
+@@ -751,8 +773,18 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	}
+ 
+ 	// Update the create info.
+-	struct xrt_swapchain_create_info xinfo = *info;
+-	xinfo.bits |= xsccp.extra_bits;
++	struct xrt_swapchain_create_info xinfo;
++	if (client_local_depth) {
++		/*
++		 * DXVK's Vulkan-image D3D11 wrapper exposes transfers as an
++		 * implementation capability even when OpenXR did not request them.
++		 * Allocate the borrowed image with the same usage superset DXVK records.
++		 */
++		client_vk_prepare_local_depth_create_info(info, &xsccp, &xinfo);
++	} else {
++		xinfo = *info;
++		xinfo.bits |= xsccp.extra_bits;
++	}
+ 
+ 	/*
+ 	 * Tell the allocator, which lives on the compositor's device, that
+@@ -820,7 +852,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	if (client_local_depth) {
+ 		struct vk_image_collection local_images = XRT_STRUCT_INIT;
+ 		xinfo.cross_device = false;
+-		ret = vk_ic_allocate(vk, &xinfo, xsc->image_count, &local_images);
++		ret = vk_ic_allocate_local(vk, &xinfo, xsc->image_count, &local_images);
+ 		if (ret != VK_SUCCESS) {
+ 			VK_ERROR(vk, "Failed to allocate the client-local %ux%u %s depth swapchain: %s", xinfo.width,
+ 			         xinfo.height, vk_format_string((VkFormat)xinfo.format), vk_result_string(ret));
+diff --git a/src/xrt/compositor/client/comp_vk_client.h b/src/xrt/compositor/client/comp_vk_client.h
+index 5daa98be5..b164d7f02 100644
+--- a/src/xrt/compositor/client/comp_vk_client.h
++++ b/src/xrt/compositor/client/comp_vk_client.h
+@@ -64,6 +64,17 @@ struct client_vk_swapchain
+ 	VkCommandBuffer release[XRT_MAX_SWAPCHAIN_IMAGES];
+ };
+ 
++enum xrt_swapchain_usage_bits
++client_vk_local_depth_required_usage(void);
++
++bool
++client_vk_is_local_depth_format_supported(struct vk_bundle *vk);
++
++void
++client_vk_prepare_local_depth_create_info(const struct xrt_swapchain_create_info *info,
++                                          const struct xrt_swapchain_create_properties *xsccp,
++                                          struct xrt_swapchain_create_info *out_info);
++
+ /*!
+  * @class client_vk_compositor
+  *
+diff --git a/tests/tests_comp_client_vulkan.cpp b/tests/tests_comp_client_vulkan.cpp
+index c278a856f..9e9ad06d3 100644
+--- a/tests/tests_comp_client_vulkan.cpp
++++ b/tests/tests_comp_client_vulkan.cpp
+@@ -241,6 +241,31 @@ struct client_local_depth_test_state
+ 	float submitted_chroma_curve{};
+ };
+ 
++TEST_CASE("client-local D32S8 create contract", "[comp_client]")
++{
++	const auto required = client_vk_local_depth_required_usage();
++	CHECK((required & XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL) != 0);
++	CHECK((required & XRT_SWAPCHAIN_USAGE_SAMPLED) != 0);
++	CHECK((required & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) != 0);
++	CHECK((required & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0);
++	CHECK((required & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0);
++
++	xrt_swapchain_create_info input{};
++	input.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
++	input.bits = (xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED |
++	                                        XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT);
++	xrt_swapchain_create_properties properties{};
++	properties.extra_bits = XRT_SWAPCHAIN_USAGE_INPUT_ATTACHMENT;
++	xrt_swapchain_create_info output{};
++	client_vk_prepare_local_depth_create_info(&input, &properties, &output);
++
++	CHECK(output.format == input.format);
++	CHECK((output.bits & input.bits) == input.bits);
++	CHECK((output.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) != 0);
++	CHECK((output.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0);
++	CHECK((output.bits & properties.extra_bits) == properties.extra_bits);
++}
++
+ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
+ {
+ 	unique_string_list required_instance_ext_list{
+@@ -265,6 +290,11 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
+ 	vk_bundle *vk = &vk_bundle_storage;
+ 	comp_vulkan_results results{};
+ 	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
++	CHECK_FALSE(vk_csci_is_format_supported(vk, VK_FORMAT_R8G8B8A8_UNORM, (xrt_swapchain_create_flags)0,
++	                                        (xrt_swapchain_usage_bits)0));
++	CHECK_FALSE(vk_csci_is_local_image_format_supported(vk, VK_FORMAT_R8G8B8A8_UNORM, (xrt_swapchain_create_flags)0,
++	                                                    (xrt_swapchain_usage_bits)0));
++	CHECK(client_vk_is_local_depth_format_supported(vk));
+ 
+ 	VkPhysicalDeviceIDProperties id_props{};
+ 	id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
