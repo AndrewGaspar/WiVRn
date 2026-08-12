@@ -23,6 +23,7 @@
 #include "clock_offset.h"
 #include "compositor/compositor.h"
 #include "inplace_vector.hpp"
+#include "recenter_retry.h"
 #include "tracking_control.h"
 #include "utils/thread_safe.h"
 #include "wivrn_android_face_tracker.h"
@@ -103,6 +104,7 @@ class wivrn_session : public xrt_system_devices
 
 	clock_offset_estimator offset_est;
 	std::atomic<XrDuration> tracking_latency; // production to reception time
+	recenter_retry recenter;
 
 	// The headset runtime is allowed to move its STAGE reference space while we stream --
 	// a guardian redraw, a room re-scan, a space re-setup. Every pose the client sends is

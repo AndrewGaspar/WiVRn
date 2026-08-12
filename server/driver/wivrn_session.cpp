@@ -72,6 +72,16 @@
 namespace wivrn
 {
 
+static bool has_valid_head_pose(const from_headset::tracking & tracking)
+{
+	const auto head = std::ranges::find(tracking.device_poses, device_id::HEAD, &from_headset::tracking::pose::device);
+	if (head == tracking.device_poses.end())
+		return false;
+
+	constexpr uint8_t required = from_headset::tracking::orientation_valid | from_headset::tracking::position_valid;
+	return (head->flags & required) == required;
+}
+
 bool is_forced_extension(const char * ext_name)
 {
 	const char * val = std::getenv("WIVRN_FORCE_EXTENSIONS");
@@ -608,9 +618,8 @@ void wivrn_session::operator()(const from_headset::tracking & tracking)
 	}
 	if (tracking.state_flags & from_headset::tracking::state_flags::recentered)
 	{
-		U_LOG_I("recentering requested");
-		if (XRT_SUCCESS != xrt_space_overseer_recenter_local_spaces(space_overseer))
-			U_LOG_W("failed to recenter local spaces");
+		if (recenter.request())
+			U_LOG_I("recentering requested");
 	}
 
 	auto offset = offset_est.get_offset();
@@ -622,6 +631,18 @@ void wivrn_session::operator()(const from_headset::tracking & tracking)
 	}
 
 	hmd.update_tracking(tracking, offset);
+	if (recenter.ready(has_valid_head_pose(tracking), static_cast<bool>(offset)))
+	{
+		if (XRT_SUCCESS == xrt_space_overseer_recenter_local_spaces(space_overseer))
+		{
+			recenter.succeeded();
+			U_LOG_I("recentered local spaces");
+		}
+		else if (recenter.failed())
+		{
+			U_LOG_W("failed to recenter local spaces; will retry after the next valid tracking update");
+		}
+	}
 	if (roles.left == left_hand_interaction_index)
 		left_hand_interaction.update_tracking(tracking, offset);
 	else
