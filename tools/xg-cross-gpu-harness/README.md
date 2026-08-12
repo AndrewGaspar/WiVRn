@@ -37,6 +37,7 @@ applied to the Monado it fetches.
 xg_harness                     # everything: the checks below, then the swapchain tests
 xg_harness --same-device       # both roles on one GPU, flag off: the legacy path
 xg_harness --array-size 2      # multiview swapchain
+xg_harness --client-local-depth # D32S8 client-local split swapchain allocations
 xg_harness --probe-opaque-fd-semaphore
 ```
 

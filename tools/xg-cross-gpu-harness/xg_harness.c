@@ -392,6 +392,7 @@ struct options
 	bool check_formats;
 	bool check_import_gate;
 	bool check_client_gpu;
+	bool check_client_local_depth;
 };
 
 static bool
@@ -705,6 +706,101 @@ run_swapchain_test(struct gpu *server, struct gpu *client, const struct options 
 	vk_ic_destroy(&server->bundle, &vkic);
 
 	CHECK(mismatches == 0, "%zu bytes differ", mismatches);
+	return true;
+}
+
+/*
+ * Exercise the two allocations used by the split D32S8 path. The application
+ * image is an ordinary optimal image on the client GPU; the compositor keeps
+ * only a tiny same-device swapchain for image availability bookkeeping.
+ */
+static bool
+run_client_local_depth_test(struct gpu *server, struct gpu *client, const struct options *opt)
+{
+	struct xrt_swapchain_create_info local_info = {
+	    .bits = XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED |
+	            XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT,
+	    .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+	    .sample_count = 1,
+	    .width = opt->width,
+	    .height = opt->height,
+	    .face_count = 1,
+	    .array_size = opt->array_size,
+	    .mip_count = 1,
+	    .cross_device = false,
+	};
+
+	printf("\n=== client-local D32S8 depth ===\n");
+	printf("  application image = %s optimal on %s\n", vk_format_string(local_info.format), client->name);
+
+	struct vk_image_collection local = {0};
+	VkResult r = vk_ic_allocate(&client->bundle, &local_info, opt->image_count, &local);
+	CHECK(r == VK_SUCCESS, "client-local vk_ic_allocate: %s", vk_result_string(r));
+	CHECK(local.images[0].plane_count == 0, "client-local image unexpectedly has a DRM modifier layout");
+
+	VkImageView view = VK_NULL_HANDLE;
+	VkImageViewCreateInfo view_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+	    .image = local.images[0].handle,
+	    .viewType = opt->array_size > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+	    .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+	    .subresourceRange =
+	        {
+	            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+	            .levelCount = 1,
+	            .layerCount = opt->array_size,
+	        },
+	};
+	VKCHECK(vkCreateImageView(client->dev, &view_info, NULL, &view), "vkCreateImageView (client-local depth)");
+
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	CHECK(begin_cmd(client, &cmd), "client-local depth begin_cmd");
+	VkImageMemoryBarrier to_app = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+	    .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+	                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+	    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	    .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .image = local.images[0].handle,
+	    .subresourceRange =
+	        {
+	            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+	            .levelCount = 1,
+	            .layerCount = opt->array_size,
+	        },
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+	                     NULL, 1, &to_app);
+	CHECK(end_submit_wait(client, cmd), "client-local depth transition");
+
+	struct xrt_swapchain_create_info backing_info = {
+	    .bits = XRT_SWAPCHAIN_USAGE_SAMPLED,
+	    .format = VK_FORMAT_R8G8B8A8_UNORM,
+	    .sample_count = 1,
+	    .width = 1,
+	    .height = 1,
+	    .face_count = 1,
+	    .array_size = 1,
+	    .mip_count = 1,
+	    .cross_device = false,
+	};
+	struct vk_image_collection backing = {0};
+	r = vk_ic_allocate(&server->bundle, &backing_info, opt->image_count, &backing);
+	CHECK(r == VK_SUCCESS, "bookkeeping vk_ic_allocate: %s", vk_result_string(r));
+	CHECK(backing.images[0].plane_count == 0, "bookkeeping image must stay on the compositor GPU");
+
+	const double local_mib = (double)local.images[0].size / (1024.0 * 1024.0);
+	const double backing_kib = (double)backing.images[0].size / 1024.0;
+	printf("  %u local image(s): %.2f MiB each; attachment+sampled view and acquire transition OK\n",
+	       local.image_count, local_mib);
+	printf("  %u bookkeeping image(s): %.2f KiB each on %s; no cross-GPU depth transfer\n", backing.image_count,
+	       backing_kib, server->name);
+
+	vkDestroyImageView(client->dev, view, NULL);
+	vk_ic_destroy(&client->bundle, &local);
+	vk_ic_destroy(&server->bundle, &backing);
 	return true;
 }
 
@@ -1071,6 +1167,8 @@ main(int argc, char **argv)
 			opt.check_import_gate = true;
 		} else if (strcmp(argv[i], "--client-gpu") == 0) {
 			opt.check_client_gpu = true;
+		} else if (strcmp(argv[i], "--client-local-depth") == 0) {
+			opt.check_client_local_depth = true;
 		} else {
 			fprintf(stderr, "unknown argument: %s\n", argv[i]);
 			return 2;
@@ -1134,7 +1232,8 @@ main(int argc, char **argv)
 	 * none runs all of them ahead of the allocating tests, since a
 	 * disagreement about what is shareable explains a later failure.
 	 */
-	const bool only_checks = opt.check_formats || opt.check_import_gate || opt.check_client_gpu;
+	const bool only_checks =
+	    opt.check_formats || opt.check_import_gate || opt.check_client_gpu || opt.check_client_local_depth;
 
 	if (!only_checks || opt.check_client_gpu) {
 		ok = run_client_gpu_resolution_test(instance, gpus, gpu_count) && ok;
@@ -1144,6 +1243,9 @@ main(int argc, char **argv)
 	}
 	if (!only_checks || opt.check_import_gate) {
 		ok = run_import_gate_test(client, &opt) && ok;
+	}
+	if (!only_checks || opt.check_client_local_depth) {
+		ok = run_client_local_depth_test(server, client, &opt) && ok;
 	}
 
 	if (only_checks) {

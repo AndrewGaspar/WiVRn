@@ -1,0 +1,654 @@
+From f7860f0d45f7e2430bcca729843b33dedfb618e7 Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Wed, 12 Aug 2026 09:44:02 -0600
+Subject: [PATCH] c/client: keep unsupported D32S8 depth local to the client
+ GPU
+
+RADV cannot export D32S8 through the only modifier shared with the NVIDIA client, while applications such as OVRPlugin require a real sampled depth/stencil swapchain before they render.
+
+Advertise D32S8 only for a cross-device Vulkan client that supports the requested usage and when the native compositor has a small bookkeeping format. Allocate the application-visible images locally, retain the native acquire/wait/release state machine through a private 1x1 swapchain, and explicitly downgrade projection-depth submission because WiVRn currently performs no depth composition or reprojection.
+
+Cover capability gating, create properties, local image allocation, the complete image lifecycle, ordinary cross-device create-info propagation, and the projection conversion. Correct two mock compositor lifecycle defects exposed by that coverage.
+
+Co-Authored-By: Codex GPT-5.6 Sol <noreply@openai.com>
+---
+ src/xrt/compositor/client/comp_vk_client.c  | 159 ++++++++++-
+ src/xrt/compositor/client/comp_vk_client.h  |  13 +
+ src/xrt/compositor/mock/mock_compositor.cpp |  12 +-
+ tests/tests_comp_client_vulkan.cpp          | 278 +++++++++++++++++++-
+ 4 files changed, 439 insertions(+), 23 deletions(-)
+
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index 6899b14aa..c3bf85900 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -15,6 +15,7 @@
+ #include "util/u_debug.h"
+ 
+ #include "comp_vk_client.h"
++#include "vk/vk_image_allocator.h"
+ 
+ // Prefixed with OXR since the only user right now is the OpenXR state tracker.
+ DEBUG_GET_ONCE_LOG_OPTION(vulkan_log, "OXR_VULKAN_LOG", U_LOGGING_INFO)
+@@ -504,9 +505,29 @@ client_vk_compositor_layer_stereo_projection_depth(struct xrt_compositor *xc,
+ 	assert(data->type == XRT_LAYER_PROJECTION_DEPTH);
+ 
+ 	xcn = to_native_compositor(xc);
++	bool client_local_depth = false;
+ 	for (uint32_t i = 0; i < data->view_count; ++i) {
+ 		xscn[i] = to_native_swapchain(xsc[i]);
+ 		d_xscn[i] = to_native_swapchain(d_xsc[i]);
++		client_local_depth |= client_vk_swapchain(d_xsc[i])->client_local_depth;
++	}
++
++	if (client_local_depth) {
++		/*
++		 * The application has rendered a valid local depth image, but the
++		 * native compositor cannot import it and does not implement depth
++		 * reprojection. Submit the colour projection explicitly instead of
++		 * handing the server a bookkeeping image and pretending it is depth.
++		 * The projection views are a common prefix of both union arms, but
++		 * chroma_key is not: copy both explicitly before changing the type.
++		 */
++		struct xrt_layer_data projection = *data;
++		projection.type = XRT_LAYER_PROJECTION;
++		for (uint32_t i = 0; i < data->view_count; ++i) {
++			projection.proj.v[i] = data->depth.v[i];
++		}
++		projection.proj.chroma_key = data->depth.chroma_key;
++		return xrt_comp_layer_projection(xcn, xdev, xscn, &projection);
+ 	}
+ 
+ 	return xrt_comp_layer_projection_depth(xcn, xdev, xscn, d_xscn, data);
+@@ -640,12 +661,71 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
+ 	}
+ }
+ 
++/*
++ * D32S8 cannot be exported by RADV as a linear dma-buf on the AMD compositor
++ * device used by the cross-GPU setup. Keep that depth swapchain local to the
++ * Vulkan client instead. The native compositor only needs an ordinary tiny
++ * swapchain to retain its existing, well-tested image availability state
++ * machine: WiVRn does not consume projection depth in either rendering path.
++ */
++#define CLIENT_LOCAL_DEPTH_FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
++#define CLIENT_LOCAL_DEPTH_BACKING_FORMAT VK_FORMAT_R8G8B8A8_UNORM
++
++static bool
++is_client_local_depth(const struct client_vk_compositor *c, const struct xrt_swapchain_create_info *info)
++{
++	return c->client_local_depth_supported && info->format == CLIENT_LOCAL_DEPTH_FORMAT &&
++	       (info->bits & XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL) != 0 &&
++	       (info->create & XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT) == 0;
++}
++
++static struct xrt_swapchain_create_info
++make_client_local_depth_backing_info(const struct xrt_swapchain_create_info *info)
++{
++	struct xrt_swapchain_create_info backing = XRT_STRUCT_INIT;
++	backing.create = info->create & XRT_SWAPCHAIN_CREATE_STATIC_IMAGE;
++	backing.bits = XRT_SWAPCHAIN_USAGE_SAMPLED;
++	backing.format = CLIENT_LOCAL_DEPTH_BACKING_FORMAT;
++	backing.sample_count = 1;
++	backing.width = 1;
++	backing.height = 1;
++	backing.face_count = 1;
++	backing.array_size = 1;
++	backing.mip_count = 1;
++	return backing;
++}
++
++static bool
++native_compositor_has_format(const struct client_vk_compositor *c, VkFormat format)
++{
++	for (uint32_t i = 0; i < c->xcn->base.info.format_count; i++) {
++		if (c->xcn->base.info.formats[i] == format) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++client_local_depth_supported(struct client_vk_compositor *c)
++{
++	const enum xrt_swapchain_usage_bits bits = XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED;
++	return c->cross_device && native_compositor_has_format(c, CLIENT_LOCAL_DEPTH_BACKING_FORMAT) &&
++	       vk_csci_is_format_supported(&c->vk, CLIENT_LOCAL_DEPTH_FORMAT, 0, bits);
++}
++
+ static xrt_result_t
+ client_vk_compositor_get_swapchain_create_properties(struct xrt_compositor *xc,
+                                                      const struct xrt_swapchain_create_info *info,
+                                                      struct xrt_swapchain_create_properties *xsccp)
+ {
+-	return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), info, xsccp);
++	struct client_vk_compositor *c = client_vk_compositor(xc);
++	if (!is_client_local_depth(c, info)) {
++		return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), info, xsccp);
++	}
++
++	const struct xrt_swapchain_create_info backing = make_client_local_depth_backing_info(info);
++	return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), &backing, xsccp);
+ }
+ 
+ static xrt_result_t
+@@ -659,9 +739,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	struct vk_bundle *vk = &c->vk;
+ 	VkResult ret;
+ 	xrt_result_t xret;
++	const bool client_local_depth = is_client_local_depth(c, info);
++	struct xrt_swapchain_create_info backing_info = make_client_local_depth_backing_info(info);
+ 
+ 	struct xrt_swapchain_create_properties xsccp = XRT_STRUCT_INIT;
+-	xret = xrt_comp_get_swapchain_create_properties(&c->xcn->base, info, &xsccp);
++	xret =
++	    xrt_comp_get_swapchain_create_properties(&c->xcn->base, client_local_depth ? &backing_info : info, &xsccp);
+ 	if (xret != XRT_SUCCESS) {
+ 		VK_ERROR(vk, "Failed to get create properties: %u", xret);
+ 		return xret;
+@@ -676,8 +759,9 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	 * these images have to be importable by ours.
+ 	 */
+ 	xinfo.cross_device = c->cross_device;
++	const struct xrt_swapchain_create_info *native_info = client_local_depth ? &backing_info : &xinfo;
+ 
+-	if (xinfo.cross_device) {
++	if (xinfo.cross_device && !client_local_depth) {
+ 		/*
+ 		 * Ask our own device whether it could import what is about to be
+ 		 * allocated, before anything is allocated. The compositor's
+@@ -708,7 +792,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	}
+ 
+ 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
+-	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
++	xret = xrt_comp_native_create_swapchain(c->xcn, native_info, &xscn);
+ 
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+@@ -731,16 +815,45 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	sc->base.base.image_count = xsc->image_count; // Fetch the number of images from the native swapchain.
+ 	sc->c = c;
+ 	sc->xscn = xscn;
++	sc->client_local_depth = client_local_depth;
+ 
+-	for (uint32_t i = 0; i < xsc->image_count; i++) {
+-		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
+-
++	if (client_local_depth) {
++		struct vk_image_collection local_images = XRT_STRUCT_INIT;
++		xinfo.cross_device = false;
++		ret = vk_ic_allocate(vk, &xinfo, xsc->image_count, &local_images);
+ 		if (ret != VK_SUCCESS) {
+-			return XRT_ERROR_VULKAN;
++			VK_ERROR(vk, "Failed to allocate the client-local %ux%u %s depth swapchain: %s", xinfo.width,
++			         xinfo.height, vk_format_string((VkFormat)xinfo.format), vk_result_string(ret));
++			xrt_swapchain_native_reference(&sc->xscn, NULL);
++			free(sc);
++			return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
+ 		}
+ 
+-		VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
+-		VK_NAME_DEVICE_MEMORY(vk, sc->mems[i], "vk_image_collection device_memory");
++		for (uint32_t i = 0; i < xsc->image_count; i++) {
++			sc->base.images[i] = local_images.images[i].handle;
++			sc->mems[i] = local_images.images[i].memory;
++			local_images.images[i].handle = VK_NULL_HANDLE;
++			local_images.images[i].memory = VK_NULL_HANDLE;
++		}
++		vk_ic_destroy(vk, &local_images);
++
++		VK_WARN(vk,
++		        "Using client-local %s images because the compositor GPU cannot export this depth format; "
++		        "projection depth will be accepted but omitted from compositor submission because WiVRn does "
++		        "not perform depth reprojection",
++		        vk_format_string((VkFormat)xinfo.format));
++	} else {
++		for (uint32_t i = 0; i < xsc->image_count; i++) {
++			ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i],
++			                                  &sc->mems[i]);
++
++			if (ret != VK_SUCCESS) {
++				return XRT_ERROR_VULKAN;
++			}
++
++			VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
++			VK_NAME_DEVICE_MEMORY(vk, sc->mems[i], "vk_image_collection device_memory");
++		}
+ 	}
+ 
+ 	vk_cmd_pool_lock(&c->pool);
+@@ -786,8 +899,8 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 		    .srcAccessMask = barrier_access_mask,
+ 		    .dstAccessMask = 0,
+ 		    .oldLayout = barrier_optimal_layout,
+-		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-		    .srcQueueFamilyIndex = vk->main_queue->family_index,
++		    .newLayout = client_local_depth ? barrier_optimal_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		    .srcQueueFamilyIndex = client_local_depth ? VK_QUEUE_FAMILY_IGNORED : vk->main_queue->family_index,
+ 		    /*
+ 		     * Who is being handed the image.
+ 		     *
+@@ -806,7 +919,9 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 		     * acquire; both halves name the same two layouts, as a queue
+ 		     * family ownership transfer with a layout change requires.
+ 		     */
+-		    .dstQueueFamilyIndex = c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
++		    .dstQueueFamilyIndex =
++		        client_local_depth ? VK_QUEUE_FAMILY_IGNORED
++		                           : (c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL),
+ 		    .image = sc->base.images[i],
+ 		    .subresourceRange = subresource_range,
+ 		};
+@@ -991,6 +1106,24 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+ 	}
+ 
+ 	c->cross_device = determine_cross_device(c, compositor_deviceUUID);
++	c->client_local_depth_supported = client_local_depth_supported(c);
++	if (c->client_local_depth_supported) {
++		bool already_listed = false;
++		for (uint32_t i = 0; i < c->base.base.info.format_count; i++) {
++			already_listed |= c->base.base.info.formats[i] == CLIENT_LOCAL_DEPTH_FORMAT;
++		}
++
++		if (!already_listed && c->base.base.info.format_count < XRT_MAX_SWAPCHAIN_FORMATS) {
++			c->base.base.info.formats[c->base.base.info.format_count++] = CLIENT_LOCAL_DEPTH_FORMAT;
++			VK_INFO((&c->vk), "Advertising %s through the cross-device client-local depth path",
++			        vk_format_string(CLIENT_LOCAL_DEPTH_FORMAT));
++		} else if (!already_listed) {
++			VK_WARN((&c->vk),
++			        "Cannot advertise %s through the client-local depth path: the swapchain format list is "
++			        "full",
++			        vk_format_string(CLIENT_LOCAL_DEPTH_FORMAT));
++		}
++	}
+ 
+ 	ret = vk_cmd_pool_init(&c->vk, &c->pool, 0);
+ 	if (ret != VK_SUCCESS) {
+diff --git a/src/xrt/compositor/client/comp_vk_client.h b/src/xrt/compositor/client/comp_vk_client.h
+index d8faa851a..5daa98be5 100644
+--- a/src/xrt/compositor/client/comp_vk_client.h
++++ b/src/xrt/compositor/client/comp_vk_client.h
+@@ -46,6 +46,16 @@ struct client_vk_swapchain
+ 	//! Non-owning reference to our parent compositor.
+ 	struct client_vk_compositor *c;
+ 
++	/*!
++	 * The application-visible images live only on the client's Vulkan device.
++	 *
++	 * Used for depth formats which cannot be represented by the dma-buf path
++	 * shared with a compositor on another GPU. The native swapchain remains as
++	 * a tiny bookkeeping swapchain for image availability; its images are never
++	 * exposed to the application or submitted as depth.
++	 */
++	bool client_local_depth;
++
+ 	// Memory
+ 	VkDeviceMemory mems[XRT_MAX_SWAPCHAIN_IMAGES];
+ 
+@@ -89,6 +99,9 @@ struct client_vk_compositor
+ 	 */
+ 	bool cross_device;
+ 
++	//! Can this client use a local D32S8 swapchain with native bookkeeping?
++	bool client_local_depth_supported;
++
+ 	bool renderdoc_enabled;
+ 	VkCommandBuffer dcb;
+ };
+diff --git a/src/xrt/compositor/mock/mock_compositor.cpp b/src/xrt/compositor/mock/mock_compositor.cpp
+index 8c95ef7f7..1163a11b9 100644
+--- a/src/xrt/compositor/mock/mock_compositor.cpp
++++ b/src/xrt/compositor/mock/mock_compositor.cpp
+@@ -62,7 +62,7 @@ mock_compositor_swapchain_release_image(struct xrt_swapchain *xsc, uint32_t inde
+ 	struct mock_compositor_swapchain *mcsc = mock_compositor_swapchain(xsc);
+ 	struct mock_compositor *mc = mcsc->mc;
+ 
+-	if (mc->swapchain_hooks.acquire_image) {
++	if (mc->swapchain_hooks.release_image) {
+ 		return mc->swapchain_hooks.release_image(mc, mcsc, index);
+ 	}
+ 	mcsc->acquired[index] = false;
+@@ -96,16 +96,16 @@ mock_compositor_swapchain_create(struct xrt_compositor *xc,
+ 	mcsc->info = *info;
+ 	mc->next_id++;
+ 
+-	*out_xsc = &mcsc->base.base;
+-	if (mc->compositor_hooks.create_swapchain) {
+-		return mc->compositor_hooks.create_swapchain(mc, mcsc, info, out_xsc);
+-	}
+-
+ 	for (uint32_t i = 0; i < image_count; i++) {
++		mcsc->handles[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+ 		mcsc->base.images[i].handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+ 		mcsc->base.images[i].use_dedicated_allocation = use_dedicated_allocation;
+ 	}
+ 
++	*out_xsc = &mcsc->base.base;
++	if (mc->compositor_hooks.create_swapchain) {
++		return mc->compositor_hooks.create_swapchain(mc, mcsc, info, out_xsc);
++	}
+ 
+ 	return XRT_SUCCESS;
+ }
+diff --git a/tests/tests_comp_client_vulkan.cpp b/tests/tests_comp_client_vulkan.cpp
+index b7d0c83a5..c278a856f 100644
+--- a/tests/tests_comp_client_vulkan.cpp
++++ b/tests/tests_comp_client_vulkan.cpp
+@@ -26,6 +26,8 @@
+ #include "xrt/xrt_compositor.h"
+ #include <xrt/xrt_deleters.hpp>
+ 
++#include <algorithm>
++#include <iterator>
+ #include <memory>
+ #include <iostream>
+ 
+@@ -102,6 +104,24 @@ using unique_compositor_vk =
+     std::unique_ptr<struct xrt_compositor_vk,
+                     xrt::deleters::ptr_ptr_deleter<struct xrt_compositor_vk, &xrt_comp_vk_destroy>>;
+ 
++static bool
++has_swapchain_format(const struct xrt_compositor *xc, int64_t format)
++{
++	for (uint32_t i = 0; i < xc->info.format_count; ++i) {
++		if (xc->info.formats[i] == format) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++struct native_create_test_state
++{
++	bool called{};
++	xrt_swapchain_create_info info{};
++};
++
+ TEST_CASE("client_compositor", "[.][needgpu]")
+ {
+ 	xrt_compositor_native *xcn = mock_create_native_compositor();
+@@ -161,12 +181,21 @@ TEST_CASE("client_compositor", "[.][needgpu]")
+ 
+ 	SECTION("CreateSwapchain calls native create")
+ 	{
+-		bool nativeCreateCalled = false;
+-		mc->userdata = &nativeCreateCalled;
++		native_create_test_state state{};
++		mc->userdata = &state;
++		mc->compositor_hooks.get_swapchain_create_properties =
++		    [](struct mock_compositor *mc, const struct xrt_swapchain_create_info *info,
++		       struct xrt_swapchain_create_properties *xsccp) {
++			    xsccp->image_count = 3;
++			    xsccp->extra_bits = XRT_SWAPCHAIN_USAGE_TRANSFER_DST;
++			    return XRT_SUCCESS;
++		    };
+ 		mc->compositor_hooks.create_swapchain =
+ 		    [](struct mock_compositor *mc, struct mock_compositor_swapchain *mcsc,
+ 		       const struct xrt_swapchain_create_info *info, struct xrt_swapchain **out_xsc) {
+-			    *static_cast<bool *>(mc->userdata) = true;
++			    auto &state = *static_cast<native_create_test_state *>(mc->userdata);
++			    state.called = true;
++			    state.info = *info;
+ 			    return XRT_SUCCESS;
+ 		    };
+ 		xrt_swapchain_create_info xsci{};
+@@ -183,7 +212,8 @@ TEST_CASE("client_compositor", "[.][needgpu]")
+ 		// This will fail because the mock compositor doesn't actually create images for Vulkan to import, but
+ 		// it will get far enough to trigger our hook and update the flag.
+ 		xrt_comp_create_swapchain(xc, &xsci, &xsc);
+-		CHECK(nativeCreateCalled);
++		CHECK(state.called);
++		CHECK((state.info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0);
+ 		xrt_swapchain_reference(&xsc, nullptr);
+ 	}
+ 
+@@ -193,3 +223,243 @@ TEST_CASE("client_compositor", "[.][needgpu]")
+ 
+ 	xrt_comp_native_destroy(&xcn);
+ }
++
++struct client_local_depth_test_state
++{
++	xrt_swapchain_create_info get_properties_info{};
++	xrt_swapchain_create_info create_info{};
++	xrt_swapchain *native_swapchain{};
++	uint32_t get_properties_calls{};
++	uint32_t create_calls{};
++	uint32_t acquire_calls{};
++	uint32_t wait_calls{};
++	uint32_t release_calls{};
++	uint32_t projection_calls{};
++	uint32_t projection_depth_calls{};
++	uint32_t image_index{1};
++	xrt_layer_type submitted_type{};
++	float submitted_chroma_curve{};
++};
++
++TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
++{
++	unique_string_list required_instance_ext_list{
++	    u_extension_list_create_from_array(instance_extensions_common, ARRAY_SIZE(instance_extensions_common))};
++	unique_string_list optional_instance_ext_list{u_extension_list_create()};
++	unique_string_list required_device_extension_list{
++	    u_extension_list_create_from_array(required_device_extensions, ARRAY_SIZE(required_device_extensions))};
++	unique_string_list optional_device_extension_list{u_extension_list_create()};
++
++	comp_vulkan_arguments args{VK_MAKE_VERSION(1, 0, 0),
++	                           vkGetInstanceProcAddr,
++	                           required_instance_ext_list.get(),
++	                           optional_instance_ext_list.get(),
++	                           required_device_extension_list.get(),
++	                           optional_device_extension_list.get(),
++	                           U_LOGGING_TRACE,
++	                           false /* only_compute_queue */,
++	                           true /*timeline_semaphore*/,
++	                           -1,
++	                           -1};
++	vk_bundle vk_bundle_storage{};
++	vk_bundle *vk = &vk_bundle_storage;
++	comp_vulkan_results results{};
++	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
++
++	VkPhysicalDeviceIDProperties id_props{};
++	id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
++	VkPhysicalDeviceProperties2 props{};
++	props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++	props.pNext = &id_props;
++	vk->vkGetPhysicalDeviceProperties2(vk->physical_device, &props);
++	xrt_uuid_t other_device_uuid{};
++	std::copy(std::begin(id_props.deviceUUID), std::end(id_props.deviceUUID), std::begin(other_device_uuid.data));
++	other_device_uuid.data[0] ^= 0xff;
++
++	xrt_compositor_native *xcn = mock_create_native_compositor();
++	xcn->base.info.formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
++	xcn->base.info.format_count = 1;
++	struct mock_compositor *mc = mock_compositor(&(xcn->base));
++	client_local_depth_test_state state{};
++	mc->userdata = &state;
++	mc->compositor_hooks.get_swapchain_create_properties = [](struct mock_compositor *mc,
++	                                                          const struct xrt_swapchain_create_info *info,
++	                                                          struct xrt_swapchain_create_properties *xsccp) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mc->userdata);
++		state.get_properties_calls++;
++		state.get_properties_info = *info;
++		xsccp->image_count = 3;
++		return XRT_SUCCESS;
++	};
++	mc->compositor_hooks.create_swapchain = [](struct mock_compositor *mc, struct mock_compositor_swapchain *mcsc,
++	                                           const struct xrt_swapchain_create_info *info,
++	                                           struct xrt_swapchain **out_xsc) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mc->userdata);
++		state.create_calls++;
++		state.create_info = *info;
++		state.native_swapchain = *out_xsc;
++		return XRT_SUCCESS;
++	};
++	mc->swapchain_hooks.acquire_image = [](struct mock_compositor *mc, struct mock_compositor_swapchain *mcsc,
++	                                       uint32_t *out_index) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mc->userdata);
++		state.acquire_calls++;
++		*out_index = state.image_index;
++		return XRT_SUCCESS;
++	};
++	mc->swapchain_hooks.wait_image = [](struct mock_compositor *mc, struct mock_compositor_swapchain *mcsc,
++	                                    uint64_t timeout_ns, uint32_t index) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mc->userdata);
++		state.wait_calls++;
++		return index == state.image_index ? XRT_SUCCESS : XRT_ERROR_NO_IMAGE_AVAILABLE;
++	};
++	mc->swapchain_hooks.release_image = [](struct mock_compositor *mc, struct mock_compositor_swapchain *mcsc,
++	                                       uint32_t index) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mc->userdata);
++		state.release_calls++;
++		return index == state.image_index ? XRT_SUCCESS : XRT_ERROR_NO_IMAGE_AVAILABLE;
++	};
++	xcn->base.layer_projection = [](struct xrt_compositor *xc, struct xrt_device *xdev,
++	                                struct xrt_swapchain *xsc[XRT_MAX_VIEWS], const struct xrt_layer_data *data) {
++		auto &state = *static_cast<client_local_depth_test_state *>(mock_compositor(xc)->userdata);
++		state.projection_calls++;
++		state.submitted_type = data->type;
++		state.submitted_chroma_curve = data->proj.chroma_key.curve;
++		return xsc[0] == state.native_swapchain && xsc[1] == state.native_swapchain
++		           ? XRT_SUCCESS
++		           : XRT_ERROR_NO_IMAGE_AVAILABLE;
++	};
++	xcn->base.layer_projection_depth =
++	    [](struct xrt_compositor *xc, struct xrt_device *xdev, struct xrt_swapchain *xsc[XRT_MAX_VIEWS],
++	       struct xrt_swapchain *d_xsc[XRT_MAX_VIEWS], const struct xrt_layer_data *data) {
++		    auto &state = *static_cast<client_local_depth_test_state *>(mock_compositor(xc)->userdata);
++		    state.projection_depth_calls++;
++		    return XRT_SUCCESS;
++	    };
++
++	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
++	    xcn,                                                     //
++	    vk->instance,                                            //
++	    vkGetInstanceProcAddr,                                   //
++	    vk->physical_device,                                     //
++	    &other_device_uuid,                                      // compositor_deviceUUID
++	    vk->device,
++#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
++	    vk->external.fence_sync_fd,              //
++	    vk->external.binary_semaphore_sync_fd,   //
++	    vk->external.timeline_semaphore_sync_fd, //
++#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
++	    vk->external.fence_win32_handle,              //
++	    vk->external.binary_semaphore_win32_handle,   //
++	    vk->external.timeline_semaphore_win32_handle, //
++#else
++#error "Need port for fence sync handles checkers"
++#endif
++	    vk->has_KHR_image_format_list, // image_format_list_enabled
++	    false,                         // dma_buf_modifier_enabled
++	    false,                         // debug_utils_enabled
++	    false,                         // renderdoc_enabled
++	    vk->main_queue->family_index,  //
++	    vk->main_queue->index);
++	REQUIRE(xcvk != nullptr);
++	struct xrt_compositor *xc = &xcvk->base;
++	REQUIRE(has_swapchain_format(xc, VK_FORMAT_D32_SFLOAT_S8_UINT));
++
++	xrt_swapchain_create_info xsci{};
++	xsci.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
++	xsci.bits = (xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED |
++	                                       XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT);
++	xsci.sample_count = 1;
++	xsci.width = 64;
++	xsci.height = 64;
++	xsci.face_count = 1;
++	xsci.array_size = 1;
++	xsci.mip_count = 1;
++
++	xrt_swapchain_create_properties xsccp{};
++	REQUIRE(xrt_comp_get_swapchain_create_properties(xc, &xsci, &xsccp) == XRT_SUCCESS);
++	CHECK(xsccp.image_count == 3);
++	CHECK(state.get_properties_info.format == VK_FORMAT_R8G8B8A8_UNORM);
++	CHECK(state.get_properties_info.bits == XRT_SWAPCHAIN_USAGE_SAMPLED);
++	CHECK(state.get_properties_info.width == 1);
++	CHECK(state.get_properties_info.height == 1);
++
++	struct xrt_swapchain *xsc = nullptr;
++	REQUIRE(xrt_comp_create_swapchain(xc, &xsci, &xsc) == XRT_SUCCESS);
++	REQUIRE(xsc != nullptr);
++	CHECK(state.create_calls == 1);
++	CHECK(state.create_info.format == VK_FORMAT_R8G8B8A8_UNORM);
++	CHECK(state.create_info.bits == XRT_SWAPCHAIN_USAGE_SAMPLED);
++	CHECK(state.create_info.width == 1);
++	CHECK(state.create_info.height == 1);
++	CHECK(xsc->image_count == 3);
++	auto *client_swapchain = reinterpret_cast<client_vk_swapchain *>(xsc);
++	CHECK(client_swapchain->client_local_depth);
++	for (uint32_t i = 0; i < xsc->image_count; ++i) {
++		CHECK(client_swapchain->base.images[i] != VK_NULL_HANDLE);
++		CHECK(client_swapchain->mems[i] != VK_NULL_HANDLE);
++	}
++
++	uint32_t image_index = UINT32_MAX;
++	REQUIRE(xrt_swapchain_acquire_image(xsc, &image_index) == XRT_SUCCESS);
++	CHECK(image_index == state.image_index);
++	REQUIRE(xrt_swapchain_wait_image(xsc, 1000000, image_index) == XRT_SUCCESS);
++	REQUIRE(xrt_swapchain_barrier_image(xsc, XRT_BARRIER_TO_APP, image_index) == XRT_SUCCESS);
++	REQUIRE(xrt_swapchain_barrier_image(xsc, XRT_BARRIER_TO_COMP, image_index) == XRT_SUCCESS);
++	REQUIRE(xrt_swapchain_release_image(xsc, image_index) == XRT_SUCCESS);
++	CHECK(state.acquire_calls == 1);
++	CHECK(state.wait_calls == 1);
++	CHECK(state.release_calls == 1);
++
++	xrt_layer_data layer{};
++	layer.type = XRT_LAYER_PROJECTION_DEPTH;
++	layer.view_count = 2;
++	layer.depth.chroma_key.curve = 17.25f;
++	struct xrt_swapchain *color_swapchains[XRT_MAX_VIEWS] = {xsc, xsc};
++	struct xrt_swapchain *depth_swapchains[XRT_MAX_VIEWS] = {xsc, xsc};
++	struct xrt_device xdev{};
++	REQUIRE(xrt_comp_layer_projection_depth(xc, &xdev, color_swapchains, depth_swapchains, &layer) == XRT_SUCCESS);
++	CHECK(state.projection_calls == 1);
++	CHECK(state.projection_depth_calls == 0);
++	CHECK(state.submitted_type == XRT_LAYER_PROJECTION);
++	CHECK(state.submitted_chroma_curve == 17.25f);
++
++	vk->vkQueueWaitIdle(vk->main_queue->queue);
++	xrt_swapchain_reference(&xsc, nullptr);
++	xrt_comp_destroy(&xc);
++	xrt_comp_native_destroy(&xcn);
++
++	// A cross-device client without a usable native backing format must not advertise the special path.
++	xcn = mock_create_native_compositor();
++	xcvk = xrt_gfx_vk_provider_create( //
++	    xcn,                           //
++	    vk->instance,                  //
++	    vkGetInstanceProcAddr,         //
++	    vk->physical_device,           //
++	    &other_device_uuid,            // compositor_deviceUUID
++	    vk->device,
++#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
++	    vk->external.fence_sync_fd,              //
++	    vk->external.binary_semaphore_sync_fd,   //
++	    vk->external.timeline_semaphore_sync_fd, //
++#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
++	    vk->external.fence_win32_handle,              //
++	    vk->external.binary_semaphore_win32_handle,   //
++	    vk->external.timeline_semaphore_win32_handle, //
++#else
++#error "Need port for fence sync handles checkers"
++#endif
++	    vk->has_KHR_image_format_list, // image_format_list_enabled
++	    false,                         // dma_buf_modifier_enabled
++	    false,                         // debug_utils_enabled
++	    false,                         // renderdoc_enabled
++	    vk->main_queue->family_index,  //
++	    vk->main_queue->index);
++	REQUIRE(xcvk != nullptr);
++	xc = &xcvk->base;
++	CHECK_FALSE(has_swapchain_format(xc, VK_FORMAT_D32_SFLOAT_S8_UINT));
++	xrt_comp_destroy(&xc);
++	xrt_comp_native_destroy(&xcn);
++
++	vk_deinit_mutex(vk);
++}
+-- 
+2.55.0
+
