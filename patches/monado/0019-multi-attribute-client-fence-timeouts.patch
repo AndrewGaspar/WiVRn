@@ -1,0 +1,136 @@
+From debdbaa096625c9c28c9acb1babd827f2909044e Mon Sep 17 00:00:00 2001
+From: no name <git-am@invalid>
+Date: Thu, 13 Aug 2026 13:23:28 -0600
+Subject: [PATCH] multi: attribute client fence timeouts
+
+Attach the server-side IPC client identity to compositor sessions and include
+it, the frame ID, and the consecutive timeout count in asynchronous fence
+diagnostics. Log whether a delayed fence recovered or ultimately failed so
+live probes can distinguish transient stalls from terminal failures without
+counting unrelated overlay clients.
+
+Co-Authored-By: Codex GPT-5.6 Sol <noreply@openai.com>
+---
+ .../compositor/multi/comp_multi_compositor.c  | 28 +++++++++++++++----
+ src/xrt/include/xrt/xrt_compositor.h          |  9 ++++++
+ src/xrt/ipc/server/ipc_server_handler.c       |  8 +++++-
+ 3 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 71c5ebf9e..01bd9f9ac 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -128,13 +128,14 @@ is_pushed_or_waiting_locked(struct multi_compositor *mc)
+ }
+ 
+ static void
+-wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
++wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr, int64_t frame_id)
+ {
+ 	COMP_TRACE_MARKER();
+ 	xrt_result_t ret = XRT_SUCCESS;
+ 
+ 	// 100ms
+ 	int64_t timeout_ns = 100 * U_TIME_1MS_IN_NS;
++	uint32_t timeout_count = 0;
+ 
+ 	do {
+ 		ret = xrt_compositor_fence_wait(*xcf_ptr, timeout_ns);
+@@ -142,14 +143,26 @@ wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
+ 			break;
+ 		}
+ 
+-		U_LOG_W("Waiting on client fence timed out > 100ms!");
++		timeout_count++;
++		U_LOG_W("Waiting on client fence timed out > 100ms! client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64
++		        " timeout_count=%u",
++		        mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
++		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
++		        frame_id, timeout_count);
+ 	} while (os_thread_helper_is_running(&mc->wait_thread.oth));
+ 
+ 	xrt_compositor_fence_destroy(xcf_ptr);
+ 
+-	if (ret != XRT_SUCCESS) {
+-		U_LOG_E("Fence waiting failed!");
+-	}
++	if (ret != XRT_SUCCESS)
++		U_LOG_E("Fence waiting failed! client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64 " result=%d",
++		        mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
++		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
++		        frame_id, ret);
++	else if (timeout_count > 0)
++		U_LOG_I("Client fence recovered after %u timeout(s): client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64,
++		        timeout_count, mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
++		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
++		        frame_id);
+ }
+ 
+ static void
+@@ -310,7 +323,7 @@ run_func(void *ptr)
+ 			wait_semaphore(mc, &xcsem, value);
+ 		}
+ 		if (xcf != NULL) {
+-			wait_fence(mc, &xcf);
++			wait_fence(mc, &xcf, frame_id);
+ 		}
+ 
+ 		// Sample time outside of lock.
+@@ -1023,6 +1036,9 @@ multi_compositor_create(struct multi_system_compositor *msc,
+ 	mc->msc = msc;
+ 	mc->xses = xses;
+ 	mc->xsi = *xsi;
++	U_LOG_I("Client fence attribution enabled: client=%u pid=%" PRIi64 " app='%s'", mc->xsi.debug_client_id,
++	        mc->xsi.debug_client_pid,
++	        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>");
+ 
+ 	os_mutex_init(&mc->slot_lock);
+ 	os_thread_helper_init(&mc->wait_thread.oth);
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 0ef9bad7f..c00ab7b36 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -17,6 +17,7 @@
+ #include "xrt/xrt_limits.h"
+ #include "xrt/xrt_defines.h"
+ #include "xrt/xrt_handles.h"
++#include "xrt/xrt_instance.h"
+ #include "xrt/xrt_config_os.h"
+ #include "xrt/xrt_config_have.h"
+ #include "xrt/xrt_windows.h"
+@@ -966,6 +967,14 @@ struct xrt_session_info
+ 	//! alignas for 32 bit client support, see @ref ipc-design
+ 	XRT_ALIGNAS(8) uint64_t flags;
+ 	uint32_t z_order;
++
++	/*
++	 * Server-populated diagnostics for attributing asynchronous compositor
++	 * work. In-process users leave these zeroed.
++	 */
++	uint32_t debug_client_id;
++	int64_t debug_client_pid;
++	char debug_application_name[XRT_MAX_APPLICATION_NAME_SIZE];
+ };
+ 
+ /*!
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index e0e9dca2f..e4a4a0c91 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -454,7 +454,13 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
+ 	// This is false in headless sessions, don't create a native compositor.
+ 	xcn_ptr = create_native_compositor ? &xcn : NULL;
+ 
+-	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, xsi, &xs, xcn_ptr);
++	struct xrt_session_info server_xsi = *xsi;
++	server_xsi.debug_client_id = ics->client_state.id;
++	server_xsi.debug_client_pid = (int64_t)ics->client_state.pid;
++	snprintf(server_xsi.debug_application_name, sizeof(server_xsi.debug_application_name), "%s",
++	         ics->client_state.info.application_name);
++
++	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, &server_xsi, &xs, xcn_ptr);
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+ 	}
+-- 
+2.55.0
