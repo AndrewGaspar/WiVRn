@@ -5,8 +5,8 @@ is suitable for a wearer-view `hypxrrecorder` backend. It records video only.
 It does not request raw passthrough-camera access, record microphone audio, or
 reuse a previous capture-consent result.
 
-This is developer tooling, not the eventual authenticated WiVRn control and
-transfer protocol. Every start command displays the Horizon system consent UI.
+Every start command displays the Horizon system consent UI. Android does not
+allow a previous MediaProjection consent token to be reused for a new capture.
 
 ## Build
 
@@ -31,7 +31,46 @@ compositing. Development overrides are available for characterization:
 Do not install it unattended. Installing replaces the running WiVRn client and
 the system consent flow must be accepted in the headset.
 
-## Attended controls
+## WiVRn control channel
+
+While the headset is connected to WiVRn, recording can be controlled from the
+host without USB debugging or an ADB connection:
+
+```sh
+wivrnctl recorder start
+# Accept the visible system capture prompt in the headset.
+wivrnctl recorder status
+wivrnctl recorder stop
+```
+
+`start` reports `waiting for headset consent` only after the headset accepts
+the control request and launches the dedicated consent Activity. It does not
+mean capture has started. Use `status`; only a `recording` state confirms that
+the encoder and MediaProjection session reached the active state.
+
+The command travels over the paired WiVRn TCP control connection. The server
+correlates each request with the headset response and returns a nonzero exit
+status for a disconnected headset, an APK without recorder support, disabled
+WiVRn encryption, a rejected request, an internal Android error, or a response
+timeout. `stop` is idempotent: stopping an already-idle recorder succeeds.
+
+Control-channel encryption is mandatory for recorder commands. WiVRn currently
+authenticates the headset public key to the host, but the client does not pin a
+long-lived host key. Do not describe this as mutual host authentication. The
+system capture-consent prompt remains the user-authorizing boundary for every
+new recording.
+
+The recorder components live in the package-private `:hypxrrecorder` process.
+The connected native client reaches that process through a private same-UID
+Android provider; it does not deliver a recorder Intent to, relaunch, or
+foreground the immersive `MainActivity`. Only the unavoidable consent Activity
+and Horizon's system UI displace XR focus.
+
+This channel controls and queries capture only. Completed videos remain on the
+headset. ADB is still required by the current probe to pull recordings or read
+device logs.
+
+## ADB fallback controls
 
 For the default local application ID:
 
@@ -65,7 +104,7 @@ the immersive WiVRn client's process or Android main thread. A future product
 version should still use a standalone companion APK so WiVRn's package-level
 VR/XR metadata cannot affect recorder-control components.
 
-The development-only wrapper runs the same commands:
+The development-only wrapper runs the ADB fallback commands:
 
 ```sh
 tools/hypxrrecorder-quest3 start
@@ -151,5 +190,5 @@ unless the recorded geometry demonstrates that.
   maximum width of 1920 pixels. The sidecar's measured cadence is authoritative.
 - A process or device crash intentionally leaves `.mp4.partial`; it may not be
   playable because MP4 finalization did not complete.
-- Production control, authenticated transfer/resume, desktop notifications,
-  and the clean host-compositor backend remain future phases.
+- Authenticated transfer/resume, desktop notifications, and the clean
+  host-compositor backend remain future phases.
