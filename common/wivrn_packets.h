@@ -194,6 +194,31 @@ struct audio_data
 	data_holder data;
 };
 
+enum class recorder_command_kind : uint8_t
+{
+	start,
+	stop,
+	status,
+};
+
+enum class recorder_state : uint8_t
+{
+	unavailable,
+	idle,
+	requesting_consent,
+	starting,
+	recording,
+	stopping,
+};
+
+enum class recorder_result : uint8_t
+{
+	ok,
+	unsupported,
+	rejected,
+	internal_error,
+};
+
 namespace from_headset
 {
 struct crypto_handshake
@@ -279,6 +304,8 @@ struct headset_info_packet
 	std::string language;
 	std::string country;
 	std::string variant;
+
+	bool recorder_control = false;
 };
 
 struct handshake
@@ -581,6 +608,15 @@ struct stop_application
 	uint32_t id;
 };
 
+struct recorder_status
+{
+	uint64_t request_id;
+	recorder_result result;
+	recorder_state state;
+	std::string detail;
+	std::optional<std::string> output;
+};
+
 // when changing this, also make sure there are handlers in wivrn_session, etc. or compilation will fail
 using packets = std::variant<
         crypto_handshake,
@@ -610,7 +646,8 @@ using packets = std::variant<
         set_active_application,
         hid::input,
         stop_application,
-        reference_space_changed>;
+        reference_space_changed,
+        recorder_status>;
 } // namespace from_headset
 
 namespace to_headset
@@ -824,6 +861,12 @@ struct running_applications
 	std::vector<application> applications;
 };
 
+struct recorder_control
+{
+	uint64_t request_id;
+	recorder_command_kind command;
+};
+
 using packets = std::variant<
         crypto_handshake,
         pin_check_2,
@@ -842,6 +885,7 @@ using packets = std::variant<
         stream_tab_change,
         application_list,
         application_icon,
-        running_applications>;
+        running_applications,
+        recorder_control>;
 } // namespace to_headset
 } // namespace wivrn

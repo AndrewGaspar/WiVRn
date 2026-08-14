@@ -61,6 +61,7 @@ using packets = std::variant<
         wivrn::from_headset::start_app,
         wivrn::from_headset::stream_tab_changed,
         wivrn::from_headset::battery,
+        wivrn::from_headset::recorder_status,
         headset_connected,
         headset_disconnected,
         headset_wear,
@@ -80,7 +81,7 @@ struct set_bitrate
 	uint32_t bitrate_bps;
 };
 
-using packets = std::variant<stop, disconnect, set_bitrate, wivrn::to_headset::stream_tab_change>;
+using packets = std::variant<stop, disconnect, set_bitrate, wivrn::to_headset::stream_tab_change, wivrn::to_headset::recorder_control>;
 } // namespace to_monado
 
 extern std::optional<wivrn::typed_socket<wivrn::UnixDatagram, to_monado::packets, from_monado::packets>> wivrn_ipc_socket_monado;

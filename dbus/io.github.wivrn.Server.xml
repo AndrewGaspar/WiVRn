@@ -28,6 +28,12 @@
 	<interface name="io.github.wivrn.Server">
 		<method name="Disconnect"/>
 		<method name="Quit"/>
+		<method name="RecorderCommand">
+			<arg type="s" name="Command" direction="in"/>
+			<arg type="s" name="State" direction="out"/>
+			<arg type="s" name="Detail" direction="out"/>
+			<arg type="s" name="Output" direction="out"/>
+		</method>
 		<method name="RevokeKey">
 			<arg type="s" name="PublicKey"/>
 		</method>

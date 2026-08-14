@@ -78,3 +78,8 @@ endif()
 target_include_directories(wivrn-common-base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(wivrn-common PUBLIC Boost::pfr OpenSSL::Crypto wivrn-external wivrn-common-base)
 target_compile_definitions(wivrn-common PUBLIC VULKAN_HPP_NO_STRUCT_CONSTRUCTORS)
+
+if (WIVRN_BUILD_TEST)
+    add_executable(recorder-packets test_recorder_packets.cpp)
+    target_link_libraries(recorder-packets PRIVATE wivrn-common)
+endif()

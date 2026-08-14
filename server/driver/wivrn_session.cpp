@@ -1087,6 +1087,11 @@ void wivrn_session::operator()(const from_headset::stop_application & req)
 	}
 }
 
+void wivrn_session::operator()(from_headset::recorder_status && status)
+{
+	send_to_main(std::move(status));
+}
+
 void wivrn_session::operator()(audio_data && data)
 {
 	if (audio_handle)
@@ -1110,6 +1115,11 @@ void wivrn_session::operator()(to_monado::set_bitrate && data)
 }
 
 void wivrn_session::operator()(to_headset::stream_tab_change && data)
+{
+	send_control(std::move(data));
+}
+
+void wivrn_session::operator()(to_headset::recorder_control && data)
 {
 	send_control(std::move(data));
 }
@@ -1415,6 +1425,8 @@ void wivrn_session::reconnect(std::stop_token stop)
 			headset_info.language = info.language;
 			headset_info.country = info.country;
 			headset_info.variant = info.variant;
+			headset_info.recorder_control = info.recorder_control;
+			send_to_main(headset_info);
 
 			break;
 		}

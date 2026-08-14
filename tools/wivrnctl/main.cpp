@@ -326,6 +326,28 @@ void disconnect()
 	call_method(get_user_bus(), "Disconnect", "");
 }
 
+void recorder(std::string_view command)
+{
+	auto response = call_method(get_user_bus(), "RecorderCommand", "s", command.data());
+
+	const char * state;
+	const char * detail;
+	const char * output;
+	int ret = sd_bus_message_read(response.get(), "sss", &state, &detail, &output);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), "failed to read recorder response");
+
+	if (command == "start" and std::string_view(state) == "requesting_consent")
+		std::cout << "waiting for headset consent" << std::endl;
+	else
+		std::cout << state << std::endl;
+
+	if (*detail)
+		std::cout << detail << std::endl;
+	if (*output)
+		std::cout << "output: " << output << std::endl;
+}
+
 int main(int argc, char ** argv)
 {
 	CLI::App app;
@@ -372,6 +394,15 @@ int main(int argc, char ** argv)
 
 	app.add_subcommand("disconnect", "Disconnect headset")
 	        ->callback(disconnect);
+
+	auto recorder_command = app.add_subcommand("recorder", "Control the headset recorder");
+	recorder_command->require_subcommand(1);
+	recorder_command->add_subcommand("start", "Request a new recording")
+	        ->callback([]() { recorder("start"); });
+	recorder_command->add_subcommand("stop", "Stop and finalize the current recording")
+	        ->callback([]() { recorder("stop"); });
+	recorder_command->add_subcommand("status", "Show recorder state")
+	        ->callback([]() { recorder("status"); });
 
 	std::string tab_name;
 	app.add_subcommand("tab", "Show or set current tab on headset")
