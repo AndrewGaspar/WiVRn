@@ -489,9 +489,10 @@ public final class HypxrRecorderService extends Service
 		File directory = new File(base, "HypXRRecorder");
 		if (!directory.isDirectory() && !directory.mkdirs())
 			return;
-		String outputPath = files == null ? state.output() : outputFile(files).getAbsolutePath();
+		HypxrRecorderStateMachine.Snapshot snapshot = state.snapshot();
+		String outputPath = files == null ? snapshot.output : outputFile(files).getAbsolutePath();
 		String output = outputPath == null ? "null" : "\"" + jsonEscape(outputPath) + "\"";
-		String json = "{\n  \"state\": \"" + state.state().name().toLowerCase(Locale.ROOT) + "\",\n  \"result\": \"" + state.result().name().toLowerCase(Locale.ROOT) + "\",\n  \"detail\": \"" + jsonEscape(state.detail()) + "\",\n  \"output\": " + output + "\n}\n";
+		String json = "{\n  \"state\": \"" + snapshot.state.name().toLowerCase(Locale.ROOT) + "\",\n  \"result\": \"" + snapshot.result.name().toLowerCase(Locale.ROOT) + "\",\n  \"detail\": \"" + jsonEscape(snapshot.detail) + "\",\n  \"output\": " + output + "\n}\n";
 		writeFile(new File(directory, "status.json"), json);
 	}
 

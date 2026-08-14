@@ -67,9 +67,11 @@ public class HypxrRecorderStateMachineTest
 		assertTrue(state.requestStart());
 		assertTrue(state.consentResult(true));
 		state.failed("failed: encoder", "capture.mp4.partial");
-		assertEquals(HypxrRecorderStateMachine.State.IDLE, state.state());
-		assertEquals(HypxrRecorderStateMachine.Result.INTERNAL_ERROR, state.result());
-		assertEquals("capture.mp4.partial", state.output());
+		HypxrRecorderStateMachine.Snapshot failure = state.snapshot();
+		assertEquals(HypxrRecorderStateMachine.State.IDLE, failure.state);
+		assertEquals(HypxrRecorderStateMachine.Result.INTERNAL_ERROR, failure.result);
+		assertEquals("failed: encoder", failure.detail);
+		assertEquals("capture.mp4.partial", failure.output);
 		assertTrue(state.requestStart());
 		assertEquals(HypxrRecorderStateMachine.Result.OK, state.result());
 	}

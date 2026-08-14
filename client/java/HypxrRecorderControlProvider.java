@@ -44,16 +44,18 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 			{
 				if (!HypxrRecorderController.startFromControl(getContext()))
 				{
-					int result = resultCode(HypxrRecorderController.STATE.result());
-					return response(result == RESULT_OK ? RESULT_REJECTED : result, HypxrRecorderController.STATE.detail());
+					HypxrRecorderStateMachine.Snapshot snapshot = HypxrRecorderController.STATE.snapshot();
+					int result = resultCode(snapshot.result);
+					return response(result == RESULT_OK ? RESULT_REJECTED : result, snapshot.detail, snapshot);
 				}
 			}
 			else if (METHOD_STOP.equals(method))
 				HypxrRecorderController.stopFromControl(getContext());
 			else if (!METHOD_STATUS.equals(method))
 				return response(RESULT_REJECTED, "unknown recorder command");
-			int result = METHOD_STATUS.equals(method) ? resultCode(HypxrRecorderController.STATE.result()) : RESULT_OK;
-			return response(result, HypxrRecorderController.STATE.detail());
+			HypxrRecorderStateMachine.Snapshot snapshot = HypxrRecorderController.STATE.snapshot();
+			int result = METHOD_STATUS.equals(method) ? resultCode(snapshot.result) : RESULT_OK;
+			return response(result, snapshot.detail, snapshot);
 		}
 		catch (RuntimeException e)
 		{
@@ -74,11 +76,16 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 
 	private static Bundle response(int result, String detail)
 	{
+		return response(result, detail, HypxrRecorderController.STATE.snapshot());
+	}
+
+	private static Bundle response(int result, String detail, HypxrRecorderStateMachine.Snapshot snapshot)
+	{
 		Bundle bundle = new Bundle();
 		bundle.putInt(KEY_RESULT, result);
-		bundle.putInt(KEY_STATE, result == RESULT_UNSUPPORTED ? 0 : stateCode(HypxrRecorderController.STATE.state()));
+		bundle.putInt(KEY_STATE, result == RESULT_UNSUPPORTED ? 0 : stateCode(snapshot.state));
 		bundle.putString(KEY_DETAIL, detail);
-		String output = HypxrRecorderController.STATE.output();
+		String output = snapshot.output;
 		if (output != null)
 			bundle.putString(KEY_OUTPUT, output);
 		return bundle;

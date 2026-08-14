@@ -186,7 +186,8 @@ final class HypxrRecorderController
 
 	static String status()
 	{
-		return "state=" + STATE.state().name().toLowerCase() + " detail=" + STATE.detail();
+		HypxrRecorderStateMachine.Snapshot snapshot = STATE.snapshot();
+		return "state=" + snapshot.state.name().toLowerCase() + " detail=" + snapshot.detail;
 	}
 
 	static void report(Context context, String message)

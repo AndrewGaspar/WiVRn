@@ -18,6 +18,22 @@ final class HypxrRecorderStateMachine
 		INTERNAL_ERROR
 	}
 
+	static final class Snapshot
+	{
+		final State state;
+		final Result result;
+		final String detail;
+		final String output;
+
+		Snapshot(State state, Result result, String detail, String output)
+		{
+			this.state = state;
+			this.result = result;
+			this.detail = detail;
+			this.output = output;
+		}
+	}
+
 	private State state = State.IDLE;
 	private Result result = Result.OK;
 	private String detail = "ready";
@@ -153,6 +169,11 @@ final class HypxrRecorderStateMachine
 	synchronized String output()
 	{
 		return output;
+	}
+
+	synchronized Snapshot snapshot()
+	{
+		return new Snapshot(state, result, detail, output);
 	}
 
 	synchronized void recoverIdle(String reason, String path, Result recoveredResult)

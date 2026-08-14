@@ -685,7 +685,10 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 				                   else if (status.result == recorder_result::rejected)
 					                   error_name = "io.github.wivrn.Server.RecorderRejected";
 
-				                   g_dbus_method_invocation_return_dbus_error(invocation, error_name, status.detail.c_str());
+				                   auto detail = status.detail;
+				                   if (status.output)
+					                   detail += "; output=" + *status.output;
+				                   g_dbus_method_invocation_return_dbus_error(invocation, error_name, detail.c_str());
 			                   }
 			                   else
 			                   {

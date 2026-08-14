@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Development-only Quest 3 truth-probe control. Production hypxrrecorder will
-# use WiVRn's encrypted control channel instead of ADB.
+# Development fallback for direct Quest 3 control and artifact transfer.
+# Normal start/stop/status control uses WiVRn's encrypted control channel.
 
 package=${HYPXRRECORDER_PACKAGE:-org.meumeu.wivrn.local}
 consent_activity=org.meumeu.wivrn.HypxrRecorderConsentActivity
