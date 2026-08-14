@@ -107,4 +107,18 @@ public class HypxrRecorderStateMachineTest
 		assertEquals(HypxrRecorderStateMachine.State.REQUESTING_CONSENT, state.state());
 		assertEquals(null, state.output());
 	}
+
+	@Test
+	public void failedStopDispatchRestoresRecordingState()
+	{
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		assertTrue(state.requestStart());
+		assertTrue(state.consentResult(true));
+		assertTrue(state.recordingStarted("capture.mp4.partial"));
+		assertTrue(state.requestStop("host-command"));
+		assertTrue(state.stopDispatchFailed("service unavailable"));
+		assertEquals(HypxrRecorderStateMachine.State.RECORDING, state.state());
+		assertEquals("recording; stop dispatch failed: service unavailable", state.detail());
+		assertEquals("capture.mp4.partial", state.output());
+	}
 }

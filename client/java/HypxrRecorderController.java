@@ -134,7 +134,16 @@ final class HypxrRecorderController
 	{
 		if (!STATE.requestStop("host-command"))
 			return;
-		dispatchStop(context, "host-command");
+		try
+		{
+			dispatchStop(context, "host-command");
+		}
+		catch (RuntimeException e)
+		{
+			STATE.stopDispatchFailed(e.toString());
+			HypxrRecorderService.writeStatus(context, STATE, null);
+			throw e;
+		}
 	}
 
 	static void recoverState(Context context)

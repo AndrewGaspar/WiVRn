@@ -14,6 +14,8 @@ final class HypxrRecorderStateMachine
 	private State state = State.IDLE;
 	private String detail = "ready";
 	private String output;
+	private State stateBeforeStop;
+	private String detailBeforeStop;
 
 	synchronized boolean requestStart()
 	{
@@ -70,8 +72,21 @@ final class HypxrRecorderStateMachine
 	{
 		if (state == State.IDLE || state == State.STOPPING)
 			return false;
+		stateBeforeStop = state;
+		detailBeforeStop = detail;
 		state = State.STOPPING;
 		detail = reason;
+		return true;
+	}
+
+	synchronized boolean stopDispatchFailed(String reason)
+	{
+		if (state != State.STOPPING || stateBeforeStop == null)
+			return false;
+		state = stateBeforeStop;
+		detail = detailBeforeStop + "; stop dispatch failed: " + reason;
+		stateBeforeStop = null;
+		detailBeforeStop = null;
 		return true;
 	}
 
@@ -79,6 +94,8 @@ final class HypxrRecorderStateMachine
 	{
 		state = State.IDLE;
 		detail = reason;
+		stateBeforeStop = null;
+		detailBeforeStop = null;
 	}
 
 	synchronized void stopped(String reason, String path)
