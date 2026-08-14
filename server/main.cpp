@@ -312,6 +312,10 @@ void start_server(configuration config)
 		wivrn_server_set_session_running(dbus_server, true);
 		server_watch = g_child_watch_add(server_pid, [](pid_t, int status, void *) {
 			wivrn_server_set_session_running(dbus_server, false);
+			fail_pending_recorder_requests("io.github.wivrn.Server.RecorderDisconnected", "WiVRn driver exited while processing recorder command");
+			recorder_control_supported = false;
+			set_inhibitors_connected(false);
+			wivrn_server_set_headset_connected(dbus_server, false);
 			display_child_status(status, "Server");
 			g_source_remove(server_watch);
 			if (server_kill_watch)

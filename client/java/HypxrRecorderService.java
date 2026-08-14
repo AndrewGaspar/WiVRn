@@ -423,7 +423,11 @@ public final class HypxrRecorderService extends Service
 			writeMetadata(elapsedMs, failure == null ? "encoder produced no track" : failure.toString());
 
 		String detail = failure == null ? "stopped: " + stopReason : "failed: " + failure;
-		HypxrRecorderController.STATE.stopped(detail, files == null ? null : outputFile(files).getAbsolutePath());
+		String output = files == null ? null : outputFile(files).getAbsolutePath();
+		if (failure == null)
+			HypxrRecorderController.STATE.stopped(detail, output);
+		else
+			HypxrRecorderController.STATE.failed(detail, output);
 		writeStatus(this, HypxrRecorderController.STATE, files);
 		Log.i(TAG, detail + (files == null ? "" : "; output=" + outputFile(files)));
 		stopForeground(true);
@@ -487,7 +491,7 @@ public final class HypxrRecorderService extends Service
 			return;
 		String outputPath = files == null ? state.output() : outputFile(files).getAbsolutePath();
 		String output = outputPath == null ? "null" : "\"" + jsonEscape(outputPath) + "\"";
-		String json = "{\n  \"state\": \"" + state.state().name().toLowerCase(Locale.ROOT) + "\",\n  \"detail\": \"" + jsonEscape(state.detail()) + "\",\n  \"output\": " + output + "\n}\n";
+		String json = "{\n  \"state\": \"" + state.state().name().toLowerCase(Locale.ROOT) + "\",\n  \"result\": \"" + state.result().name().toLowerCase(Locale.ROOT) + "\",\n  \"detail\": \"" + jsonEscape(state.detail()) + "\",\n  \"output\": " + output + "\n}\n";
 		writeFile(new File(directory, "status.json"), json);
 	}
 

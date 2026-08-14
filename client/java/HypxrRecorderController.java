@@ -49,7 +49,7 @@ final class HypxrRecorderController
 		}
 		catch (RuntimeException e)
 		{
-			STATE.stopped("consent UI failed: " + e);
+			STATE.failed("consent UI failed: " + e, null);
 			HypxrRecorderService.writeStatus(activity, STATE, null);
 			Log.e(TAG, "cannot show capture consent", e);
 			return false;
@@ -105,7 +105,7 @@ final class HypxrRecorderController
 		}
 		catch (RuntimeException e)
 		{
-			STATE.stopped("service start failed: " + e);
+			STATE.failed("service start failed: " + e, null);
 			HypxrRecorderService.writeStatus(activity, STATE, null);
 			Log.e(TAG, "cannot start capture service", e);
 		}
@@ -160,15 +160,28 @@ final class HypxrRecorderController
 			String previousState = json.optString("state", "idle");
 			String detail = json.optString("detail", "ready");
 			String output = json.isNull("output") ? null : json.optString("output", null);
+			HypxrRecorderStateMachine.Result result = persistedResult(json.optString("result", ""), detail);
 			if (!"idle".equals(previousState))
+			{
 				detail = "interrupted: recorder process restarted from " + previousState;
-			STATE.recoverIdle(detail, output);
+				result = HypxrRecorderStateMachine.Result.INTERNAL_ERROR;
+			}
+			STATE.recoverIdle(detail, output, result);
 			HypxrRecorderService.writeStatus(context, STATE, null);
 		}
 		catch (Exception e)
 		{
 			Log.w(TAG, "cannot recover recorder status", e);
 		}
+	}
+
+	private static HypxrRecorderStateMachine.Result persistedResult(String value, String detail)
+	{
+		if ("rejected".equals(value) || "consent denied".equals(detail))
+			return HypxrRecorderStateMachine.Result.REJECTED;
+		if ("internal_error".equals(value) || detail.startsWith("failed:") || detail.startsWith("interrupted:") || detail.contains(" failed:"))
+			return HypxrRecorderStateMachine.Result.INTERNAL_ERROR;
+		return HypxrRecorderStateMachine.Result.OK;
 	}
 
 	static String status()

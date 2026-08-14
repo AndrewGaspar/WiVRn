@@ -31,6 +31,7 @@ public class HypxrRecorderStateMachineTest
 		assertTrue(state.requestStart());
 		assertFalse(state.consentResult(false));
 		assertEquals(HypxrRecorderStateMachine.State.IDLE, state.state());
+		assertEquals(HypxrRecorderStateMachine.Result.REJECTED, state.result());
 		assertEquals("consent denied", state.detail());
 		assertTrue(state.requestStart());
 	}
@@ -65,9 +66,12 @@ public class HypxrRecorderStateMachineTest
 		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
 		assertTrue(state.requestStart());
 		assertTrue(state.consentResult(true));
-		state.stopped("failed: encoder");
+		state.failed("failed: encoder", "capture.mp4.partial");
 		assertEquals(HypxrRecorderStateMachine.State.IDLE, state.state());
+		assertEquals(HypxrRecorderStateMachine.Result.INTERNAL_ERROR, state.result());
+		assertEquals("capture.mp4.partial", state.output());
 		assertTrue(state.requestStart());
+		assertEquals(HypxrRecorderStateMachine.Result.OK, state.result());
 	}
 
 	@Test
@@ -99,11 +103,12 @@ public class HypxrRecorderStateMachineTest
 	public void processRestartRecoveryCannotOverwriteLiveState()
 	{
 		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
-		state.recoverIdle("interrupted: recorder process restarted", "old.partial");
+		state.recoverIdle("interrupted: recorder process restarted", "old.partial", HypxrRecorderStateMachine.Result.INTERNAL_ERROR);
 		assertEquals("interrupted: recorder process restarted", state.detail());
+		assertEquals(HypxrRecorderStateMachine.Result.INTERNAL_ERROR, state.result());
 		assertEquals("old.partial", state.output());
 		assertTrue(state.requestStart());
-		state.recoverIdle("stale", "stale.mp4");
+		state.recoverIdle("stale", "stale.mp4", HypxrRecorderStateMachine.Result.OK);
 		assertEquals(HypxrRecorderStateMachine.State.REQUESTING_CONSENT, state.state());
 		assertEquals(null, state.output());
 	}

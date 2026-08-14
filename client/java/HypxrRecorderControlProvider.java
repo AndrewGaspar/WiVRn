@@ -43,17 +43,32 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 			if (METHOD_START.equals(method))
 			{
 				if (!HypxrRecorderController.startFromControl(getContext()))
-					return response(RESULT_REJECTED, HypxrRecorderController.STATE.detail());
+				{
+					int result = resultCode(HypxrRecorderController.STATE.result());
+					return response(result == RESULT_OK ? RESULT_REJECTED : result, HypxrRecorderController.STATE.detail());
+				}
 			}
 			else if (METHOD_STOP.equals(method))
 				HypxrRecorderController.stopFromControl(getContext());
 			else if (!METHOD_STATUS.equals(method))
 				return response(RESULT_REJECTED, "unknown recorder command");
-			return response(RESULT_OK, HypxrRecorderController.STATE.detail());
+			int result = METHOD_STATUS.equals(method) ? resultCode(HypxrRecorderController.STATE.result()) : RESULT_OK;
+			return response(result, HypxrRecorderController.STATE.detail());
 		}
 		catch (RuntimeException e)
 		{
 			return response(RESULT_INTERNAL_ERROR, e.toString());
+		}
+	}
+
+	private static int resultCode(HypxrRecorderStateMachine.Result result)
+	{
+		switch (result)
+		{
+			case OK: return RESULT_OK;
+			case REJECTED: return RESULT_REJECTED;
+			case INTERNAL_ERROR: return RESULT_INTERNAL_ERROR;
+			default: return RESULT_INTERNAL_ERROR;
 		}
 	}
 

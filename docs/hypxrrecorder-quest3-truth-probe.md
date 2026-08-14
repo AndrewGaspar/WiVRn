@@ -51,8 +51,10 @@ the encoder and MediaProjection session reached the active state.
 The command travels over the paired WiVRn TCP control connection. The server
 correlates each request with the headset response and returns a nonzero exit
 status for a disconnected headset, an APK without recorder support, disabled
-WiVRn encryption, a rejected request, an internal Android error, or a response
-timeout. `stop` is idempotent: stopping an already-idle recorder succeeds.
+WiVRn encryption, a rejected request, an Android control or asynchronous
+capture failure, or a response timeout. Asynchronous failure state is persisted
+by the recorder process and returned by `status`. `stop` is idempotent: stopping
+an already-idle recorder succeeds.
 
 Control-channel encryption is mandatory for recorder commands. WiVRn currently
 authenticates the headset public key to the host, but the client does not pin a

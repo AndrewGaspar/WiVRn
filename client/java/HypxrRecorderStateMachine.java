@@ -11,10 +11,19 @@ final class HypxrRecorderStateMachine
 		STOPPING
 	}
 
+	enum Result
+	{
+		OK,
+		REJECTED,
+		INTERNAL_ERROR
+	}
+
 	private State state = State.IDLE;
+	private Result result = Result.OK;
 	private String detail = "ready";
 	private String output;
 	private State stateBeforeStop;
+	private Result resultBeforeStop;
 	private String detailBeforeStop;
 
 	synchronized boolean requestStart()
@@ -22,6 +31,7 @@ final class HypxrRecorderStateMachine
 		if (state != State.IDLE)
 			return false;
 		state = State.REQUESTING_CONSENT;
+		result = Result.OK;
 		detail = "waiting for system capture consent";
 		output = null;
 		return true;
@@ -32,6 +42,7 @@ final class HypxrRecorderStateMachine
 		if (state != State.REQUESTING_CONSENT)
 			return false;
 		state = State.IDLE;
+		result = Result.INTERNAL_ERROR;
 		detail = reason;
 		return true;
 	}
@@ -48,6 +59,7 @@ final class HypxrRecorderStateMachine
 		else
 		{
 			state = State.IDLE;
+			result = Result.REJECTED;
 			detail = "consent denied";
 		}
 		return granted;
@@ -58,6 +70,7 @@ final class HypxrRecorderStateMachine
 		if (state != State.STARTING)
 			return false;
 		state = State.RECORDING;
+		result = Result.OK;
 		detail = "recording";
 		output = path;
 		return true;
@@ -73,8 +86,10 @@ final class HypxrRecorderStateMachine
 		if (state == State.IDLE || state == State.STOPPING)
 			return false;
 		stateBeforeStop = state;
+		resultBeforeStop = result;
 		detailBeforeStop = detail;
 		state = State.STOPPING;
+		result = Result.OK;
 		detail = reason;
 		return true;
 	}
@@ -84,8 +99,10 @@ final class HypxrRecorderStateMachine
 		if (state != State.STOPPING || stateBeforeStop == null)
 			return false;
 		state = stateBeforeStop;
+		result = resultBeforeStop;
 		detail = detailBeforeStop + "; stop dispatch failed: " + reason;
 		stateBeforeStop = null;
+		resultBeforeStop = null;
 		detailBeforeStop = null;
 		return true;
 	}
@@ -93,8 +110,21 @@ final class HypxrRecorderStateMachine
 	synchronized void stopped(String reason)
 	{
 		state = State.IDLE;
+		result = Result.OK;
 		detail = reason;
 		stateBeforeStop = null;
+		resultBeforeStop = null;
+		detailBeforeStop = null;
+	}
+
+	synchronized void failed(String reason, String path)
+	{
+		state = State.IDLE;
+		result = Result.INTERNAL_ERROR;
+		detail = reason;
+		output = path;
+		stateBeforeStop = null;
+		resultBeforeStop = null;
 		detailBeforeStop = null;
 	}
 
@@ -115,15 +145,21 @@ final class HypxrRecorderStateMachine
 		return detail;
 	}
 
+	synchronized Result result()
+	{
+		return result;
+	}
+
 	synchronized String output()
 	{
 		return output;
 	}
 
-	synchronized void recoverIdle(String reason, String path)
+	synchronized void recoverIdle(String reason, String path, Result recoveredResult)
 	{
 		if (state != State.IDLE || !"ready".equals(detail))
 			return;
+		result = recoveredResult;
 		detail = reason;
 		output = path;
 	}

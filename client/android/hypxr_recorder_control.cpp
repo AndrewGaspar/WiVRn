@@ -30,30 +30,45 @@ static jobject activity()
 static std::optional<std::string> bundle_string(JNIEnv & env, jobject bundle, const char * key)
 {
 	jclass bundle_class = env.GetObjectClass(bundle);
-	if (!bundle_class || clear_exception(env))
+	const bool bundle_class_exception = clear_exception(env);
+	if (bundle_class_exception || !bundle_class)
+	{
+		if (bundle_class)
+			env.DeleteLocalRef(bundle_class);
 		return std::nullopt;
+	}
 	jmethodID get_string = env.GetMethodID(bundle_class, "getString", "(Ljava/lang/String;)Ljava/lang/String;");
-	if (!get_string || clear_exception(env))
+	if (clear_exception(env) || !get_string)
 	{
 		env.DeleteLocalRef(bundle_class);
 		return std::nullopt;
 	}
 	jstring key_string = env.NewStringUTF(key);
-	if (!key_string || clear_exception(env))
+	const bool key_exception = clear_exception(env);
+	if (key_exception || !key_string)
 	{
+		if (key_string)
+			env.DeleteLocalRef(key_string);
 		env.DeleteLocalRef(bundle_class);
 		return std::nullopt;
 	}
 	auto value = static_cast<jstring>(env.CallObjectMethod(bundle, get_string, key_string));
 	env.DeleteLocalRef(key_string);
 	env.DeleteLocalRef(bundle_class);
-	if (clear_exception(env) || !value)
-		return std::nullopt;
-	const char * chars = env.GetStringUTFChars(value, nullptr);
-	if (!chars)
+	const bool value_exception = clear_exception(env);
+	if (value_exception || !value)
 	{
+		if (value)
+			env.DeleteLocalRef(value);
+		return std::nullopt;
+	}
+	const char * chars = env.GetStringUTFChars(value, nullptr);
+	const bool chars_exception = clear_exception(env);
+	if (chars_exception || !chars)
+	{
+		if (chars)
+			env.ReleaseStringUTFChars(value, chars);
 		env.DeleteLocalRef(value);
-		clear_exception(env);
 		return std::nullopt;
 	}
 	std::string result{chars};
@@ -65,17 +80,25 @@ static std::optional<std::string> bundle_string(JNIEnv & env, jobject bundle, co
 static int bundle_int(JNIEnv & env, jobject bundle, const char * key, int fallback)
 {
 	jclass bundle_class = env.GetObjectClass(bundle);
-	if (!bundle_class || clear_exception(env))
+	const bool bundle_class_exception = clear_exception(env);
+	if (bundle_class_exception || !bundle_class)
+	{
+		if (bundle_class)
+			env.DeleteLocalRef(bundle_class);
 		return fallback;
+	}
 	jmethodID get_int = env.GetMethodID(bundle_class, "getInt", "(Ljava/lang/String;I)I");
-	if (!get_int || clear_exception(env))
+	if (clear_exception(env) || !get_int)
 	{
 		env.DeleteLocalRef(bundle_class);
 		return fallback;
 	}
 	jstring key_string = env.NewStringUTF(key);
-	if (!key_string || clear_exception(env))
+	const bool key_exception = clear_exception(env);
+	if (key_exception || !key_string)
 	{
+		if (key_string)
+			env.DeleteLocalRef(key_string);
 		env.DeleteLocalRef(bundle_class);
 		return fallback;
 	}
@@ -94,10 +117,15 @@ bool hypxr_recorder_control::supported()
 		return false;
 	auto & env = jni::jni_thread::env();
 	jclass activity_class = env.GetObjectClass(act);
-	if (!activity_class || clear_exception(env))
+	const bool activity_class_exception = clear_exception(env);
+	if (activity_class_exception || !activity_class)
+	{
+		if (activity_class)
+			env.DeleteLocalRef(activity_class);
 		return false;
+	}
 	jmethodID method = env.GetMethodID(activity_class, "hypxrRecorderControlEnabled", "()Z");
-	if (!method || clear_exception(env))
+	if (clear_exception(env) || !method)
 	{
 		env.DeleteLocalRef(activity_class);
 		return false;
@@ -133,24 +161,29 @@ from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_i
 
 	auto & env = jni::jni_thread::env();
 	jclass activity_class = env.GetObjectClass(act);
-	if (!activity_class || clear_exception(env))
+	const bool activity_class_exception = clear_exception(env);
+	if (activity_class_exception || !activity_class)
 	{
+		if (activity_class)
+			env.DeleteLocalRef(activity_class);
 		result.detail = "Android activity class unavailable";
 		return result;
 	}
 	jmethodID method = env.GetMethodID(activity_class, "hypxrRecorderCommand", "(I)Landroid/os/Bundle;");
-	if (!method)
+	if (clear_exception(env) || !method)
 	{
 		env.DeleteLocalRef(activity_class);
-		clear_exception(env);
 		result.detail = "recorder command method unavailable";
 		return result;
 	}
 
 	jobject bundle = env.CallObjectMethod(act, method, static_cast<jint>(command_kind));
 	env.DeleteLocalRef(activity_class);
-	if (clear_exception(env) || !bundle)
+	const bool bundle_exception = clear_exception(env);
+	if (bundle_exception || !bundle)
 	{
+		if (bundle)
+			env.DeleteLocalRef(bundle);
 		result.detail = "recorder command IPC failed";
 		return result;
 	}
