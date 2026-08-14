@@ -43,6 +43,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 #include <gio/gio.h>
 #include <glib-unix.h>
@@ -229,11 +230,24 @@ bool headset_is_connected = false;
 // a headset that has not reported yet is assumed to be worn.
 bool headset_is_worn = true;
 bool headset_wear_known = false;
+bool recorder_control_supported = false;
+
+struct pending_recorder_request
+{
+	GDBusMethodInvocation * invocation;
+	guint timeout_source;
+};
+
+std::unordered_map<uint64_t, pending_recorder_request> pending_recorder_requests;
+uint64_t next_recorder_request_id = 1;
+constexpr size_t max_pending_recorder_requests = 16;
+constexpr guint recorder_request_timeout_ms = 5000;
 // Refreshed from the configuration when a headset connects
 inhibit_policy inhibit = inhibit_policy::session;
 
 void update_inhibitors();
 void set_inhibitors_connected(bool connected);
+void fail_pending_recorder_requests(const char * error_name, const char * message);
 
 gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data);
 void stop_listening();
@@ -626,6 +640,8 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   wivrn_server_set_headset_connected(dbus_server, true);
 		                   },
 		                   [&](const from_monado::headset_disconnected &) {
+			                   fail_pending_recorder_requests("io.github.wivrn.Server.RecorderDisconnected", "headset disconnected while processing recorder command");
+			                   recorder_control_supported = false;
 			                   start_publishing();
 			                   set_inhibitors_connected(false);
 			                   wivrn_server_set_headset_connected(dbus_server, false);
@@ -644,6 +660,38 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 		                   },
 		                   [&](const from_monado::server_error & e) {
 			                   wivrn_server_emit_server_error(dbus_server, e.where.c_str(), e.message.c_str());
+		                   },
+		                   [&](const wivrn::from_headset::recorder_status & status) {
+			                   auto it = pending_recorder_requests.find(status.request_id);
+			                   if (it == pending_recorder_requests.end())
+			                   {
+				                   std::cerr << "Ignoring recorder response for unknown request " << status.request_id << std::endl;
+				                   return;
+			                   }
+
+			                   auto invocation = it->second.invocation;
+			                   g_source_remove(it->second.timeout_source);
+			                   pending_recorder_requests.erase(it);
+
+			                   if (status.result != recorder_result::ok)
+			                   {
+				                   const char * error_name = "io.github.wivrn.Server.RecorderInternalError";
+				                   if (status.result == recorder_result::unsupported)
+					                   error_name = "io.github.wivrn.Server.RecorderUnsupported";
+				                   else if (status.result == recorder_result::rejected)
+					                   error_name = "io.github.wivrn.Server.RecorderRejected";
+
+				                   g_dbus_method_invocation_return_dbus_error(invocation, error_name, status.detail.c_str());
+			                   }
+			                   else
+			                   {
+				                   const auto state = magic_enum::enum_name(status.state);
+				                   const auto output = status.output.value_or("");
+				                   g_dbus_method_invocation_return_value(
+				                           invocation,
+				                           g_variant_new("(sss)", std::string(state).c_str(), status.detail.c_str(), output.c_str()));
+			                   }
+			                   g_object_unref(invocation);
 		                   },
 		           },
 		           *packet);
@@ -717,10 +765,104 @@ gboolean on_handle_disconnect(WivrnServer * skeleton,
 
 gboolean on_handle_quit(WivrnServer * skeleton, GDBusMethodInvocation * invocation, gpointer user_data)
 {
+	fail_pending_recorder_requests("io.github.wivrn.Server.RecorderUnavailable", "WiVRn server is shutting down");
 	quitting_main_loop = true;
 	update_fsm();
 
 	g_dbus_method_invocation_return_value(invocation, nullptr);
+	return G_SOURCE_CONTINUE;
+}
+
+void fail_pending_recorder_requests(const char * error_name, const char * message)
+{
+	for (auto & [request_id, pending]: pending_recorder_requests)
+	{
+		g_source_remove(pending.timeout_source);
+		g_dbus_method_invocation_return_dbus_error(pending.invocation, error_name, message);
+		g_object_unref(pending.invocation);
+	}
+	pending_recorder_requests.clear();
+}
+
+gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocation * invocation, const gchar * command, gpointer user_data)
+{
+	if (enc_state == wivrn_connection::encryption_state::disabled)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderEncryptionRequired", "recorder control requires an encrypted headset connection");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (not headset_is_connected)
+	{
+		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", "no headset is connected");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (not recorder_control_supported)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderUnsupported", "connected headset does not support recorder control");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (pending_recorder_requests.size() >= max_pending_recorder_requests)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderBusy", "too many recorder commands are awaiting responses");
+		return G_SOURCE_CONTINUE;
+	}
+
+	auto command_kind = magic_enum::enum_cast<recorder_command_kind>(command);
+	if (not command_kind)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "recorder command must be start, stop, or status");
+		return G_SOURCE_CONTINUE;
+	}
+
+	uint64_t request_id;
+	do
+	{
+		request_id = next_recorder_request_id++;
+	} while (request_id == 0 or pending_recorder_requests.contains(request_id));
+	auto timeout_source = g_timeout_add_full(
+	        G_PRIORITY_DEFAULT,
+	        recorder_request_timeout_ms,
+	        [](gpointer data) {
+		        const auto request_id = *static_cast<uint64_t *>(data);
+		        auto it = pending_recorder_requests.find(request_id);
+		        if (it == pending_recorder_requests.end())
+			        return G_SOURCE_REMOVE;
+
+		        auto invocation = it->second.invocation;
+		        pending_recorder_requests.erase(it);
+		        g_dbus_method_invocation_return_dbus_error(
+		                invocation, "io.github.wivrn.Server.RecorderTimeout", "headset did not answer recorder command in time");
+		        g_object_unref(invocation);
+		        return G_SOURCE_REMOVE;
+	        },
+	        new uint64_t(request_id),
+	        [](gpointer data) { delete static_cast<uint64_t *>(data); });
+
+	pending_recorder_requests.emplace(
+	        request_id,
+	        pending_recorder_request{
+	                .invocation = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation)),
+	                .timeout_source = timeout_source,
+	        });
+	try
+	{
+		wivrn_ipc_socket_main_loop->send(to_headset::recorder_control{.request_id = request_id, .command = *command_kind});
+	}
+	catch (const std::exception & e)
+	{
+		auto it = pending_recorder_requests.find(request_id);
+		g_source_remove(it->second.timeout_source);
+		pending_recorder_requests.erase(it);
+		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", e.what());
+		g_object_unref(invocation);
+	}
 	return G_SOURCE_CONTINUE;
 }
 
@@ -918,6 +1060,7 @@ void on_headset_info_packet(const wivrn::from_headset::headset_info_packet & inf
 	codecs.push_back(nullptr);
 	wivrn_server_set_supported_codecs(dbus_server, codecs.data());
 	wivrn_server_set_system_name(dbus_server, info.system_name.c_str());
+	recorder_control_supported = info.recorder_control;
 }
 
 void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer user_data)
@@ -944,6 +1087,8 @@ void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer
 	                 "handle-quit",
 	                 G_CALLBACK(on_handle_quit),
 	                 NULL);
+
+	g_signal_connect(dbus_server, "handle-recorder-command", G_CALLBACK(on_handle_recorder_command), NULL);
 
 	g_signal_connect(dbus_server,
 	                 "handle-revoke-key",

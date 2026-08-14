@@ -203,12 +203,14 @@ public:
 	void operator()(const from_headset::get_running_applications &);
 	void operator()(const from_headset::set_active_application &);
 	void operator()(const from_headset::stop_application &);
+	void operator()(from_headset::recorder_status &&);
 	void operator()(audio_data &&);
 
 	void operator()(to_monado::stop &&);
 	void operator()(to_monado::disconnect &&);
 	void operator()(to_monado::set_bitrate &&);
 	void operator()(to_headset::stream_tab_change &&);
+	void operator()(to_headset::recorder_control &&);
 
 	bool has_stream()
 	{
