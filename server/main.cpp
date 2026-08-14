@@ -312,6 +312,10 @@ void start_server(configuration config)
 		wivrn_server_set_session_running(dbus_server, true);
 		server_watch = g_child_watch_add(server_pid, [](pid_t, int status, void *) {
 			wivrn_server_set_session_running(dbus_server, false);
+			fail_pending_recorder_requests("io.github.wivrn.Server.RecorderDisconnected", "WiVRn driver exited while processing recorder command");
+			recorder_control_supported = false;
+			set_inhibitors_connected(false);
+			wivrn_server_set_headset_connected(dbus_server, false);
 			display_child_status(status, "Server");
 			g_source_remove(server_watch);
 			if (server_kill_watch)
@@ -681,7 +685,10 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 				                   else if (status.result == recorder_result::rejected)
 					                   error_name = "io.github.wivrn.Server.RecorderRejected";
 
-				                   g_dbus_method_invocation_return_dbus_error(invocation, error_name, status.detail.c_str());
+				                   auto detail = status.detail;
+				                   if (status.output)
+					                   detail += "; output=" + *status.output;
+				                   g_dbus_method_invocation_return_dbus_error(invocation, error_name, detail.c_str());
 			                   }
 			                   else
 			                   {
