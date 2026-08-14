@@ -16,6 +16,25 @@ public class MainActivity extends android.app.NativeActivity
 	@Override
 	public native void onActivityResult(int requestCode, int resultCode, android.content.Intent data);
 
+	public boolean hypxrRecorderControlEnabled()
+	{
+		return HypxrRecorderController.enabled(this);
+	}
+
+	public android.os.Bundle hypxrRecorderCommand(int command)
+	{
+		String method;
+		switch (command)
+		{
+			case 0: method = HypxrRecorderControlProvider.METHOD_START; break;
+			case 1: method = HypxrRecorderControlProvider.METHOD_STOP; break;
+			case 2: method = HypxrRecorderControlProvider.METHOD_STATUS; break;
+			default: throw new IllegalArgumentException("unknown recorder command " + command);
+		}
+		android.net.Uri uri = android.net.Uri.parse("content://" + getPackageName() + ".hypxrrecorder.control");
+		return getContentResolver().call(uri, method, null, null);
+	}
+
 	private android.content.BroadcastReceiver BatteryInfoReceiver = null;
 
 	@Override

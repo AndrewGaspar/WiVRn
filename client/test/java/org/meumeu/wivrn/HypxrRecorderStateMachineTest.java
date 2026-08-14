@@ -69,4 +69,42 @@ public class HypxrRecorderStateMachineTest
 		assertEquals(HypxrRecorderStateMachine.State.IDLE, state.state());
 		assertTrue(state.requestStart());
 	}
+
+	@Test
+	public void failedConsentLaunchRollsBackOnlyPendingStart()
+	{
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		assertTrue(state.requestStart());
+		assertTrue(state.cancelStart("launch failed"));
+		assertEquals(HypxrRecorderStateMachine.State.IDLE, state.state());
+		assertEquals("launch failed", state.detail());
+		assertFalse(state.cancelStart("duplicate rollback"));
+	}
+
+	@Test
+	public void outputTracksCurrentRecordingAndFinalFile()
+	{
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		assertTrue(state.requestStart());
+		assertTrue(state.consentResult(true));
+		assertTrue(state.recordingStarted("capture.mp4.partial"));
+		assertEquals("capture.mp4.partial", state.output());
+		state.stopped("stopped: user", "capture.mp4");
+		assertEquals("capture.mp4", state.output());
+		assertTrue(state.requestStart());
+		assertEquals(null, state.output());
+	}
+
+	@Test
+	public void processRestartRecoveryCannotOverwriteLiveState()
+	{
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		state.recoverIdle("interrupted: recorder process restarted", "old.partial");
+		assertEquals("interrupted: recorder process restarted", state.detail());
+		assertEquals("old.partial", state.output());
+		assertTrue(state.requestStart());
+		state.recoverIdle("stale", "stale.mp4");
+		assertEquals(HypxrRecorderStateMachine.State.REQUESTING_CONSENT, state.state());
+		assertEquals(null, state.output());
+	}
 }

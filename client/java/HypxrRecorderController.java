@@ -7,6 +7,12 @@ import android.media.projection.MediaProjectionManager;
 import android.util.Log;
 import android.widget.Toast;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+
+import org.json.JSONObject;
+
 final class HypxrRecorderController
 {
 	static final String ACTION_START = "org.meumeu.wivrn.HYPXR_RECORD_START";
@@ -27,7 +33,9 @@ final class HypxrRecorderController
 
 	static boolean requestConsent(Activity activity)
 	{
-		if (!STATE.requestStart())
+		if (STATE.state() == HypxrRecorderStateMachine.State.IDLE && !STATE.requestStart())
+			return false;
+		if (STATE.state() != HypxrRecorderStateMachine.State.REQUESTING_CONSENT)
 		{
 			report(activity, "start ignored: " + status());
 			return false;
@@ -47,6 +55,31 @@ final class HypxrRecorderController
 			return false;
 		}
 		return true;
+	}
+
+	static boolean startFromControl(Context context)
+	{
+		HypxrRecorderStateMachine.State current = STATE.state();
+		if (current != HypxrRecorderStateMachine.State.IDLE)
+			return current != HypxrRecorderStateMachine.State.STOPPING;
+		if (!STATE.requestStart())
+			return false;
+		HypxrRecorderService.writeStatus(context, STATE, null);
+
+		Intent consent = new Intent(context, HypxrRecorderConsentActivity.class)
+			.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+		try
+		{
+			context.startActivity(consent);
+			return true;
+		}
+		catch (RuntimeException e)
+		{
+			STATE.cancelStart("consent activity launch failed: " + e);
+			HypxrRecorderService.writeStatus(context, STATE, null);
+			Log.e(TAG, "cannot launch capture consent activity", e);
+			return false;
+		}
 	}
 
 	static boolean handleActivityResult(Activity activity, int requestCode, int resultCode, Intent data)
@@ -86,10 +119,47 @@ final class HypxrRecorderController
 			report(context, "stop ignored: " + status());
 			return;
 		}
+		dispatchStop(context, reason);
+	}
+
+	private static void dispatchStop(Context context, String reason)
+	{
 		Intent service = new Intent(context, HypxrRecorderService.class);
 		service.setAction(HypxrRecorderService.ACTION_END);
 		service.putExtra(HypxrRecorderService.EXTRA_STOP_REASON, reason);
 		context.startService(service);
+	}
+
+	static void stopFromControl(Context context)
+	{
+		if (!STATE.requestStop("host-command"))
+			return;
+		dispatchStop(context, "host-command");
+	}
+
+	static void recoverState(Context context)
+	{
+		File movies = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES);
+		if (movies == null)
+			return;
+		File status = new File(new File(movies, "HypXRRecorder"), "status.json");
+		if (!status.isFile())
+			return;
+		try
+		{
+			JSONObject json = new JSONObject(new String(Files.readAllBytes(status.toPath()), StandardCharsets.UTF_8));
+			String previousState = json.optString("state", "idle");
+			String detail = json.optString("detail", "ready");
+			String output = json.isNull("output") ? null : json.optString("output", null);
+			if (!"idle".equals(previousState))
+				detail = "interrupted: recorder process restarted from " + previousState;
+			STATE.recoverIdle(detail, output);
+			HypxrRecorderService.writeStatus(context, STATE, null);
+		}
+		catch (Exception e)
+		{
+			Log.w(TAG, "cannot recover recorder status", e);
+		}
 	}
 
 	static String status()

@@ -108,6 +108,14 @@
             android:process=":hypxrrecorder"
             tools:ignore="MissingClass" />
 
+        <provider
+            android:name="org.meumeu.wivrn.HypxrRecorderControlProvider"
+            android:authorities="${applicationId}.hypxrrecorder.control"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:exported="false"
+            android:process=":hypxrrecorder"
+            tools:ignore="MissingClass" />
+
         <!-- Development-only MediaProjection controls. Keep these separate from the
              immersive NativeActivity: delivering recorder commands to MainActivity
              changes the Quest OpenXR session's focus/visibility state. -->

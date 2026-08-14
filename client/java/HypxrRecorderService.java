@@ -229,7 +229,7 @@ public final class HypxrRecorderService extends Service
 
 		startedAtMs = SystemClock.elapsedRealtime();
 		progress.start(startedAtMs);
-		if (!HypxrRecorderController.STATE.recordingStarted())
+		if (!HypxrRecorderController.STATE.recordingStarted(files.partial.getAbsolutePath()))
 			throw new IllegalStateException("recorder state changed during setup");
 		writeStatus(this, HypxrRecorderController.STATE, files);
 		startForeground(NOTIFICATION_ID, notification("Recording " + width + "x" + height));
@@ -423,7 +423,7 @@ public final class HypxrRecorderService extends Service
 			writeMetadata(elapsedMs, failure == null ? "encoder produced no track" : failure.toString());
 
 		String detail = failure == null ? "stopped: " + stopReason : "failed: " + failure;
-		HypxrRecorderController.STATE.stopped(detail);
+		HypxrRecorderController.STATE.stopped(detail, files == null ? null : outputFile(files).getAbsolutePath());
 		writeStatus(this, HypxrRecorderController.STATE, files);
 		Log.i(TAG, detail + (files == null ? "" : "; output=" + outputFile(files)));
 		stopForeground(true);
@@ -485,7 +485,8 @@ public final class HypxrRecorderService extends Service
 		File directory = new File(base, "HypXRRecorder");
 		if (!directory.isDirectory() && !directory.mkdirs())
 			return;
-		String output = files == null ? "null" : "\"" + jsonEscape(outputFile(files).getAbsolutePath()) + "\"";
+		String outputPath = files == null ? state.output() : outputFile(files).getAbsolutePath();
+		String output = outputPath == null ? "null" : "\"" + jsonEscape(outputPath) + "\"";
 		String json = "{\n  \"state\": \"" + state.state().name().toLowerCase(Locale.ROOT) + "\",\n  \"detail\": \"" + jsonEscape(state.detail()) + "\",\n  \"output\": " + output + "\n}\n";
 		writeFile(new File(directory, "status.json"), json);
 	}

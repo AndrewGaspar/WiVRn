@@ -20,6 +20,7 @@
 #include "stream.h"
 
 #ifdef __ANDROID__
+#include "android/hypxr_recorder_control.h"
 #include "application.h"
 #endif
 
@@ -162,6 +163,20 @@ void scenes::stream::operator()(to_headset::application_icon && icon)
 void scenes::stream::operator()(to_headset::running_applications && apps)
 {
 	*running_applications.lock() = std::move(apps);
+}
+
+void scenes::stream::operator()(to_headset::recorder_control && control)
+{
+#ifdef __ANDROID__
+	network_session->send_control(hypxr_recorder_control::command(control.request_id, control.command));
+#else
+	network_session->send_control(from_headset::recorder_status{
+	        .request_id = control.request_id,
+	        .result = recorder_result::unsupported,
+	        .state = recorder_state::unavailable,
+	        .detail = "recorder control is only available on Android",
+	});
+#endif
 }
 
 void scenes::stream::start_application(std::string appid)

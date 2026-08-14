@@ -13,6 +13,7 @@ final class HypxrRecorderStateMachine
 
 	private State state = State.IDLE;
 	private String detail = "ready";
+	private String output;
 
 	synchronized boolean requestStart()
 	{
@@ -20,6 +21,16 @@ final class HypxrRecorderStateMachine
 			return false;
 		state = State.REQUESTING_CONSENT;
 		detail = "waiting for system capture consent";
+		output = null;
+		return true;
+	}
+
+	synchronized boolean cancelStart(String reason)
+	{
+		if (state != State.REQUESTING_CONSENT)
+			return false;
+		state = State.IDLE;
+		detail = reason;
 		return true;
 	}
 
@@ -40,13 +51,19 @@ final class HypxrRecorderStateMachine
 		return granted;
 	}
 
-	synchronized boolean recordingStarted()
+	synchronized boolean recordingStarted(String path)
 	{
 		if (state != State.STARTING)
 			return false;
 		state = State.RECORDING;
 		detail = "recording";
+		output = path;
 		return true;
+	}
+
+	synchronized boolean recordingStarted()
+	{
+		return recordingStarted(null);
 	}
 
 	synchronized boolean requestStop(String reason)
@@ -64,6 +81,13 @@ final class HypxrRecorderStateMachine
 		detail = reason;
 	}
 
+	synchronized void stopped(String reason, String path)
+	{
+		stopped(reason);
+		if (path != null)
+			output = path;
+	}
+
 	synchronized State state()
 	{
 		return state;
@@ -72,5 +96,18 @@ final class HypxrRecorderStateMachine
 	synchronized String detail()
 	{
 		return detail;
+	}
+
+	synchronized String output()
+	{
+		return output;
+	}
+
+	synchronized void recoverIdle(String reason, String path)
+	{
+		if (state != State.IDLE || !"ready".equals(detail))
+			return;
+		detail = reason;
+		output = path;
 	}
 }

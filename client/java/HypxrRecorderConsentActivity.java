@@ -24,9 +24,13 @@ public final class HypxrRecorderConsentActivity extends Activity
 		{
 			// Android preserves startActivityForResult routing across Activity
 			// recreation. Wait for that result; never create a second consent token.
-			requested = true;
-			Log.i(TAG, "consent activity recreated; awaiting existing request result");
-			return;
+			if (HypxrRecorderController.STATE.state() == HypxrRecorderStateMachine.State.REQUESTING_CONSENT)
+			{
+				requested = true;
+				Log.i(TAG, "consent activity recreated; awaiting existing request result");
+				return;
+			}
+			Log.w(TAG, "consent activity recreated without a pending recorder request; restarting consent");
 		}
 		requested = HypxrRecorderController.requestConsent(this);
 		if (!requested)

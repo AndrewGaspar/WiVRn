@@ -1,0 +1,90 @@
+package org.meumeu.wivrn;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Process;
+
+public final class HypxrRecorderControlProvider extends ContentProvider
+{
+	static final String METHOD_START = "start";
+	static final String METHOD_STOP = "stop";
+	static final String METHOD_STATUS = "status";
+	static final String KEY_RESULT = "result";
+	static final String KEY_STATE = "state";
+	static final String KEY_DETAIL = "detail";
+	static final String KEY_OUTPUT = "output";
+
+	static final int RESULT_OK = 0;
+	static final int RESULT_UNSUPPORTED = 1;
+	static final int RESULT_REJECTED = 2;
+	static final int RESULT_INTERNAL_ERROR = 3;
+
+	@Override
+	public boolean onCreate()
+	{
+		HypxrRecorderController.recoverState(getContext());
+		return true;
+	}
+
+	@Override
+	public Bundle call(String method, String arg, Bundle extras)
+	{
+		if (Binder.getCallingUid() != Process.myUid())
+			throw new SecurityException("HypXR recorder control is private to WiVRn");
+		if (!HypxrRecorderController.enabled(getContext()))
+			return response(RESULT_UNSUPPORTED, "recorder support is disabled in this APK");
+
+		try
+		{
+			if (METHOD_START.equals(method))
+			{
+				if (!HypxrRecorderController.startFromControl(getContext()))
+					return response(RESULT_REJECTED, HypxrRecorderController.STATE.detail());
+			}
+			else if (METHOD_STOP.equals(method))
+				HypxrRecorderController.stopFromControl(getContext());
+			else if (!METHOD_STATUS.equals(method))
+				return response(RESULT_REJECTED, "unknown recorder command");
+			return response(RESULT_OK, HypxrRecorderController.STATE.detail());
+		}
+		catch (RuntimeException e)
+		{
+			return response(RESULT_INTERNAL_ERROR, e.toString());
+		}
+	}
+
+	private static Bundle response(int result, String detail)
+	{
+		Bundle bundle = new Bundle();
+		bundle.putInt(KEY_RESULT, result);
+		bundle.putInt(KEY_STATE, result == RESULT_UNSUPPORTED ? 0 : stateCode(HypxrRecorderController.STATE.state()));
+		bundle.putString(KEY_DETAIL, detail);
+		String output = HypxrRecorderController.STATE.output();
+		if (output != null)
+			bundle.putString(KEY_OUTPUT, output);
+		return bundle;
+	}
+
+	private static int stateCode(HypxrRecorderStateMachine.State state)
+	{
+		switch (state)
+		{
+			case IDLE: return 1;
+			case REQUESTING_CONSENT: return 2;
+			case STARTING: return 3;
+			case RECORDING: return 4;
+			case STOPPING: return 5;
+			default: return 0;
+		}
+	}
+
+	@Override public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) { return null; }
+	@Override public String getType(Uri uri) { return null; }
+	@Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }
+	@Override public int delete(Uri uri, String selection, String[] selectionArgs) { throw new UnsupportedOperationException(); }
+	@Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { throw new UnsupportedOperationException(); }
+}
