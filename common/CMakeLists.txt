@@ -16,6 +16,8 @@ add_dependencies(wivrn-common-base wivrn-version)
 
 add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
     crypto.cpp
+    hypxr_recording_name.cpp
+    hypxr_sha256.cpp
     smp.cpp
     secrets.cpp
     wivrn_sockets.cpp
@@ -82,4 +84,7 @@ target_compile_definitions(wivrn-common PUBLIC VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 if (WIVRN_BUILD_TEST)
     add_executable(recorder-packets test_recorder_packets.cpp)
     target_link_libraries(recorder-packets PRIVATE wivrn-common)
+
+    add_executable(recorder-names test_recorder_names.cpp)
+    target_link_libraries(recorder-names PRIVATE wivrn-common)
 endif()
