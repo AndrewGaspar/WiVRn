@@ -21,6 +21,18 @@ public class MainActivity extends android.app.NativeActivity
 		return HypxrRecorderController.enabled(this);
 	}
 
+	// Absolute path of the recorder output directory, or an empty string when
+	// this build has no recorder. The connected client reads finished
+	// recordings from here directly: they are this application's own files, so
+	// no cross-process call and no storage permission is involved.
+	public String hypxrRecorderDirectory()
+	{
+		if (!HypxrRecorderController.enabled(this))
+			return "";
+		java.io.File directory = HypxrRecordingFiles.directory(this);
+		return directory == null ? "" : directory.getAbsolutePath();
+	}
+
 	public android.os.Bundle hypxrRecorderCommand(int command)
 	{
 		String method;

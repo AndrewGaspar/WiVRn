@@ -148,10 +148,10 @@ final class HypxrRecorderController
 
 	static void recoverState(Context context)
 	{
-		File movies = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES);
-		if (movies == null)
+		File directory = HypxrRecordingFiles.directory(context);
+		if (directory == null)
 			return;
-		File status = new File(new File(movies, "HypXRRecorder"), "status.json");
+		File status = new File(directory, "status.json");
 		if (!status.isFile())
 			return;
 		try

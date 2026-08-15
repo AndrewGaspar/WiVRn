@@ -167,10 +167,10 @@ public final class HypxrRecorderService extends Service
 		if (frameRate <= 0 || bitRate <= 0)
 			throw new IOException("invalid capture rate " + frameRate + "fps/" + bitRate + "bps");
 
-		File base = getExternalFilesDir(Environment.DIRECTORY_MOVIES);
-		if (base == null)
+		File directory = HypxrRecordingFiles.directory(this);
+		if (directory == null)
 			throw new IOException("external Movies directory unavailable");
-		files = new HypxrRecordingFiles(new File(base, "HypXRRecorder"), new Date());
+		files = new HypxrRecordingFiles(directory, new Date());
 
 		MediaProjectionManager manager = (MediaProjectionManager)getSystemService(Context.MEDIA_PROJECTION_SERVICE);
 		projection = manager.getMediaProjection(resultCode, resultData);
@@ -483,10 +483,9 @@ public final class HypxrRecorderService extends Service
 
 	static void writeStatus(Context context, HypxrRecorderStateMachine state, HypxrRecordingFiles files)
 	{
-		File base = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
-		if (base == null)
+		File directory = HypxrRecordingFiles.directory(context);
+		if (directory == null)
 			return;
-		File directory = new File(base, "HypXRRecorder");
 		if (!directory.isDirectory() && !directory.mkdirs())
 			return;
 		HypxrRecorderStateMachine.Snapshot snapshot = state.snapshot();

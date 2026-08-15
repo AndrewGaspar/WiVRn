@@ -179,6 +179,42 @@ void scenes::stream::operator()(to_headset::recorder_control && control)
 #endif
 }
 
+void scenes::stream::operator()(to_headset::recorder_list && request)
+{
+	if (not recorder_transfer)
+	{
+		network_session->send_control(from_headset::recorder_listing{
+		        .request_id = request.request_id,
+		        .result = recorder_result::unsupported,
+		        .detail = "recorder control is not available on this client",
+		});
+		return;
+	}
+
+	recorder_transfer->list(request.request_id);
+}
+
+void scenes::stream::operator()(to_headset::recorder_pull && request)
+{
+	if (not recorder_transfer)
+	{
+		network_session->send_control(from_headset::recorder_transfer_end{
+		        .request_id = request.request_id,
+		        .result = recorder_result::unsupported,
+		        .detail = "recorder control is not available on this client",
+		});
+		return;
+	}
+
+	recorder_transfer->pull(request);
+}
+
+void scenes::stream::operator()(to_headset::recorder_pull_cancel && request)
+{
+	if (recorder_transfer)
+		recorder_transfer->cancel(request.request_id);
+}
+
 void scenes::stream::start_application(std::string appid)
 {
 	network_session->send_control(wivrn::from_headset::start_app{

@@ -137,6 +137,50 @@ bool hypxr_recorder_control::supported()
 	return result;
 }
 
+std::string hypxr_recorder_control::output_directory()
+{
+	jobject act = activity();
+	if (!act)
+		return {};
+	auto & env = jni::jni_thread::env();
+	jclass activity_class = env.GetObjectClass(act);
+	const bool activity_class_exception = clear_exception(env);
+	if (activity_class_exception || !activity_class)
+	{
+		if (activity_class)
+			env.DeleteLocalRef(activity_class);
+		return {};
+	}
+	jmethodID method = env.GetMethodID(activity_class, "hypxrRecorderDirectory", "()Ljava/lang/String;");
+	if (clear_exception(env) || !method)
+	{
+		env.DeleteLocalRef(activity_class);
+		return {};
+	}
+	auto value = static_cast<jstring>(env.CallObjectMethod(act, method));
+	env.DeleteLocalRef(activity_class);
+	const bool value_exception = clear_exception(env);
+	if (value_exception || !value)
+	{
+		if (value)
+			env.DeleteLocalRef(value);
+		return {};
+	}
+	const char * chars = env.GetStringUTFChars(value, nullptr);
+	const bool chars_exception = clear_exception(env);
+	if (chars_exception || !chars)
+	{
+		if (chars)
+			env.ReleaseStringUTFChars(value, chars);
+		env.DeleteLocalRef(value);
+		return {};
+	}
+	std::string result{chars};
+	env.ReleaseStringUTFChars(value, chars);
+	env.DeleteLocalRef(value);
+	return result;
+}
+
 from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_id, recorder_command_kind command_kind)
 {
 	from_headset::recorder_status result{
