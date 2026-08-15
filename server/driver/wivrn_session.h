@@ -289,7 +289,8 @@ private:
 	};
 	std::optional<recorder_transfer> transfer;
 
-	void close_recorder_transfer();
+	void close_recorder_transfer(bool discard_empty);
+	void finish_recorder_transfer(recorder_result result, std::string detail, uint64_t headset_size, const recorder_digest & digest, bool digest_valid);
 	void abort_recorder_transfer(const std::string & detail);
 	void send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming);
 

@@ -1151,7 +1151,7 @@ bool wivrn_session::is_streaming() const
 	return os_monotonic_get_ns() - last < streaming_idle_timeout_ns;
 }
 
-void wivrn_session::close_recorder_transfer()
+void wivrn_session::close_recorder_transfer(bool discard_empty)
 {
 	if (not transfer)
 		return;
@@ -1161,27 +1161,39 @@ void wivrn_session::close_recorder_transfer()
 		::fsync(transfer->fd);
 		::close(transfer->fd);
 	}
+
+	// A request that never delivered a byte leaves nothing worth resuming, and
+	// an empty file next to the user's videos is just litter.
+	if (discard_empty and transfer->position == 0)
+		::unlink(transfer->destination.c_str());
+
 	transfer.reset();
 }
 
-void wivrn_session::abort_recorder_transfer(const std::string & detail)
+// Ends the transfer and tells the main loop how it went, whatever the reason.
+void wivrn_session::finish_recorder_transfer(recorder_result result, std::string detail, uint64_t headset_size, const recorder_digest & digest, bool digest_valid)
 {
 	if (not transfer)
 		return;
 
 	const uint64_t request_id = transfer->request_id;
 	const uint64_t size = transfer->position;
-	close_recorder_transfer();
+	close_recorder_transfer(result != recorder_result::ok);
 
 	send_to_main(from_monado::recorder_pull_result{
 	        .request_id = request_id,
-	        .result = recorder_result::internal_error,
-	        .detail = detail,
+	        .result = result,
+	        .detail = std::move(detail),
 	        .size = size,
-	        .headset_size = 0,
-	        .sha256 = {},
-	        .digest_valid = false,
+	        .headset_size = headset_size,
+	        .sha256 = digest,
+	        .digest_valid = digest_valid,
 	});
+}
+
+void wivrn_session::abort_recorder_transfer(const std::string & detail)
+{
+	finish_recorder_transfer(recorder_result::internal_error, detail, 0, {}, false);
 }
 
 void wivrn_session::send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming)
@@ -1258,7 +1270,7 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 	}
 	catch (const std::exception & e)
 	{
-		close_recorder_transfer();
+		close_recorder_transfer(true);
 		return fail(recorder_result::internal_error, e.what());
 	}
 }
@@ -1278,8 +1290,9 @@ void wivrn_session::operator()(to_monado::recorder_pull_cancel && request)
 	}
 
 	// The headset still answers with recorder_transfer_end, but the main loop
-	// has already given up on this request and will ignore it.
-	close_recorder_transfer();
+	// has already given up on this request and will ignore it. The partial file
+	// stays: the next pull resumes it.
+	close_recorder_transfer(true);
 }
 
 void wivrn_session::operator()(from_headset::recorder_listing && listing)
@@ -1294,17 +1307,7 @@ void wivrn_session::operator()(from_headset::recorder_transfer_begin && begin)
 
 	if (begin.result != recorder_result::ok)
 	{
-		const uint64_t request_id = transfer->request_id;
-		close_recorder_transfer();
-		send_to_main(from_monado::recorder_pull_result{
-		        .request_id = request_id,
-		        .result = begin.result,
-		        .detail = begin.detail,
-		        .size = 0,
-		        .headset_size = begin.size,
-		        .sha256 = {},
-		        .digest_valid = false,
-		});
+		finish_recorder_transfer(begin.result, begin.detail, begin.size, {}, false);
 		return;
 	}
 
@@ -1382,19 +1385,7 @@ void wivrn_session::operator()(from_headset::recorder_transfer_end && end)
 	if (not transfer or transfer->request_id != end.request_id)
 		return;
 
-	const uint64_t request_id = transfer->request_id;
-	const uint64_t size = transfer->position;
-	close_recorder_transfer();
-
-	send_to_main(from_monado::recorder_pull_result{
-	        .request_id = request_id,
-	        .result = end.result,
-	        .detail = end.detail,
-	        .size = size,
-	        .headset_size = end.size,
-	        .sha256 = end.sha256,
-	        .digest_valid = end.digest_valid,
-	});
+	finish_recorder_transfer(end.result, end.detail, end.size, end.sha256, end.digest_valid);
 }
 
 struct refresh_rate_adjuster
