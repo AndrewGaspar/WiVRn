@@ -93,7 +93,7 @@ if (WIVRN_BUILD_TEST)
     # rather than only on a headset.
     FetchContent_MakeAvailable(spdlog)
     add_executable(recorder-transfer
-        ${CMAKE_CURRENT_SOURCE_DIR}/../client/test_hypxr_recorder_transfer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../client/test/test_hypxr_recorder_transfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../client/hypxr_recorder_transfer.cpp)
     target_include_directories(recorder-transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     target_link_libraries(recorder-transfer PRIVATE wivrn-common spdlog::spdlog)
