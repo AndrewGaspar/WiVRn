@@ -283,6 +283,9 @@ private:
 		uint64_t total = 0;    // size announced by the headset
 		bool streaming_pace = false;
 		std::chrono::steady_clock::time_point last_report;
+		// Rate-limits re-pacing so an intermittent video stream cannot make the
+		// pacing flap once per chunk
+		std::chrono::steady_clock::time_point last_pace_change;
 	};
 	std::optional<recorder_transfer> transfer;
 

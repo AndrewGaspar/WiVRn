@@ -1132,6 +1132,9 @@ constexpr int64_t streaming_idle_timeout_ns = 1'000'000'000;
 
 // How often the main loop hears that a transfer is still alive
 constexpr auto progress_report_interval = std::chrono::milliseconds(500);
+
+// Lower bound between two pacing changes of the same transfer
+constexpr auto pace_change_interval = std::chrono::seconds(1);
 } // namespace
 
 void wivrn_session::note_video_sent()
@@ -1238,6 +1241,7 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 	        .total = 0,
 	        .streaming_pace = streaming,
 	        .last_report = std::chrono::steady_clock::now(),
+	        .last_pace_change = std::chrono::steady_clock::now(),
 	};
 
 	U_LOG_I("Recorder transfer %lu: %s from %lu (%s)",
@@ -1337,12 +1341,15 @@ void wivrn_session::operator()(from_headset::recorder_transfer_chunk && chunk)
 		transfer->position += uint64_t(written);
 	}
 
+	const auto now = std::chrono::steady_clock::now();
+
 	// A session can start in the middle of a transfer. Re-pace in place rather
 	// than letting a full-rate download fight the video stream for airtime.
 	const bool streaming = is_streaming();
-	if (streaming != transfer->streaming_pace)
+	if (streaming != transfer->streaming_pace and now - transfer->last_pace_change >= pace_change_interval)
 	{
 		transfer->streaming_pace = streaming;
+		transfer->last_pace_change = now;
 		U_LOG_I("Recorder transfer %lu re-paced: %s",
 		        (unsigned long)transfer->request_id,
 		        streaming ? "throttled, session started streaming" : "full rate, streaming stopped");
@@ -1356,7 +1363,6 @@ void wivrn_session::operator()(from_headset::recorder_transfer_chunk && chunk)
 		}
 	}
 
-	const auto now = std::chrono::steady_clock::now();
 	if (now - transfer->last_report >= progress_report_interval)
 	{
 		transfer->last_report = now;

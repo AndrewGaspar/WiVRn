@@ -92,6 +92,10 @@ private:
 	std::vector<uint64_t> list_requests;
 	std::optional<pull_job> queued_pull;
 	uint64_t active_pull = 0;
+	// The last transfer that ran to an end packet. A re-pace can arrive after
+	// the file has already been sent; without this it would look like a request
+	// to send the tail a second time.
+	uint64_t completed_pull = 0;
 	bool cancel_active = false;
 
 	// The host's airtime budget, updated in place when the streaming state

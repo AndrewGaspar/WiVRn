@@ -133,6 +133,11 @@ void hypxr_recorder_transfer::pull(const to_headset::recorder_pull & request)
 			return;
 		}
 
+		// A re-pace for a transfer that already ended: the file is on its way,
+		// there is nothing left to pace and nothing to send again.
+		if (request.request_id == completed_pull)
+			return;
+
 		// Same request id: the server is re-pacing a transfer that is already
 		// running, not asking for a second copy of the file.
 		if (request.request_id == active_pull or (queued_pull and queued_pull->request_id == request.request_id))
@@ -223,6 +228,7 @@ void hypxr_recorder_transfer::run()
 
 		lock.lock();
 		active_pull = 0;
+		completed_pull = job.request_id;
 		cancel_active = false;
 	}
 }
