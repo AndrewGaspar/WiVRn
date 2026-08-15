@@ -65,13 +65,16 @@ struct recorder_pull_progress
 };
 
 // A recording transfer finished, for any reason. size is what the driver
-// actually wrote to the destination file.
+// actually wrote to the destination file; headset_size is what the headset says
+// the recording is, when it said so at all, which is how the main loop
+// recognizes a partial download that can no longer belong to this recording.
 struct recorder_pull_result
 {
 	uint64_t request_id;
 	wivrn::recorder_result result;
 	std::string detail;
 	uint64_t size;
+	uint64_t headset_size;
 	wivrn::recorder_digest sha256;
 	bool digest_valid;
 };
