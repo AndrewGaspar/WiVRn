@@ -1178,6 +1178,7 @@ void wivrn_session::abort_recorder_transfer(const std::string & detail)
 	        .result = recorder_result::internal_error,
 	        .detail = detail,
 	        .size = size,
+	        .headset_size = 0,
 	        .sha256 = {},
 	        .digest_valid = false,
 	});
@@ -1202,6 +1203,7 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 		        .result = result,
 		        .detail = std::move(detail),
 		        .size = 0,
+		        .headset_size = 0,
 		        .sha256 = {},
 		        .digest_valid = false,
 		});
@@ -1299,6 +1301,7 @@ void wivrn_session::operator()(from_headset::recorder_transfer_begin && begin)
 		        .result = begin.result,
 		        .detail = begin.detail,
 		        .size = 0,
+		        .headset_size = begin.size,
 		        .sha256 = {},
 		        .digest_valid = false,
 		});
@@ -1388,6 +1391,7 @@ void wivrn_session::operator()(from_headset::recorder_transfer_end && end)
 	        .result = end.result,
 	        .detail = end.detail,
 	        .size = size,
+	        .headset_size = end.size,
 	        .sha256 = end.sha256,
 	        .digest_valid = end.digest_valid,
 	});

@@ -15,9 +15,9 @@
 #include "driver/configuration.h"
 #include "driver/wivrn_connection.h"
 #include "exit_codes.h"
-#include "ipc_server_cb.h"
 #include "hypxr_recording_name.h"
 #include "hypxr_sha256.h"
+#include "ipc_server_cb.h"
 #include "protocol_version.h"
 #include "start_application.h"
 #include "utils/overloaded.h"
@@ -774,7 +774,21 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   // The partial download survives every failure below except a checksum
 			                   // mismatch, so an interrupted pull resumes instead of starting over.
 			                   if (result.result != recorder_result::ok)
+			                   {
+				                   // Unless it can no longer belong to this recording: a partial
+				                   // longer than the file on the headset would refuse every resume
+				                   // from here on, so drop it and let the next pull start clean.
+				                   std::error_code stale_error;
+				                   const auto partial = std::filesystem::file_size(pending.temporary, stale_error);
+				                   if (not stale_error and result.headset_size and partial > result.headset_size)
+				                   {
+					                   std::filesystem::remove(pending.temporary, stale_error);
+					                   return fail(recorder_error_name(result.result),
+					                               result.detail + "; the partial download did not match the recording and was discarded");
+				                   }
+
 				                   return fail(recorder_error_name(result.result), result.detail);
+			                   }
 
 			                   if (not result.digest_valid)
 				                   return fail("io.github.wivrn.Server.RecorderChecksumMismatch", "the headset did not report a checksum");
@@ -1185,7 +1199,12 @@ gboolean on_handle_recorder_pull(WivrnServer * skeleton,
 	// checksum, never produce a bad recording.
 	uint64_t offset = 0;
 	if (std::filesystem::is_regular_file(temporary))
-		offset = std::filesystem::file_size(temporary, error);
+	{
+		error.clear();
+		const auto size = std::filesystem::file_size(temporary, error);
+		if (not error)
+			offset = size;
+	}
 
 	const uint64_t request_id = allocate_recorder_request_id();
 	pending_recorder_pulls.emplace(
