@@ -219,6 +219,21 @@ enum class recorder_result : uint8_t
 	internal_error,
 };
 
+// One entry of the headset's recorder output directory.
+struct recorder_entry
+{
+	// Bare file name, never a path. Complete recordings satisfy
+	// wivrn::is_valid_recording_name() and are the only ones that can be pulled.
+	std::string name;
+	uint64_t size;
+	int64_t modified_s; // seconds since the Unix epoch, 0 if unknown
+	bool complete;      // false for a still-recording ".partial" file
+};
+
+// SHA-256 of a complete recording, computed by the headset while it reads the
+// file and verified by the host before the download is renamed into place.
+using recorder_digest = std::array<uint8_t, 32>;
+
 namespace from_headset
 {
 struct crypto_handshake
@@ -617,6 +632,47 @@ struct recorder_status
 	std::optional<std::string> output;
 };
 
+// Answer to to_headset::recorder_list
+struct recorder_listing
+{
+	uint64_t request_id;
+	recorder_result result;
+	std::string detail;
+	std::vector<recorder_entry> entries;
+};
+
+// First answer to to_headset::recorder_pull. A result other than ok ends the
+// transfer immediately; no chunk and no recorder_transfer_end follows.
+struct recorder_transfer_begin
+{
+	uint64_t request_id;
+	recorder_result result;
+	std::string detail;
+	uint64_t size;      // total size of the recording on the headset
+	uint64_t offset;    // first byte that will be sent, for a resumed transfer
+	int64_t modified_s; // seconds since the Unix epoch, 0 if unknown
+};
+
+// Bytes [offset, offset + data.size()) of the recording. Chunks are sent in
+// order, and their size is the pacing the server asked for.
+struct recorder_transfer_chunk
+{
+	uint64_t request_id;
+	uint64_t offset;
+	std::vector<uint8_t> data;
+};
+
+// Last answer to to_headset::recorder_pull, sent for both success and failure.
+struct recorder_transfer_end
+{
+	uint64_t request_id;
+	recorder_result result;
+	std::string detail;
+	uint64_t size;           // total size of the recording, all offsets included
+	recorder_digest sha256;  // over the whole file, not just the transferred part
+	bool digest_valid;
+};
+
 // when changing this, also make sure there are handlers in wivrn_session, etc. or compilation will fail
 using packets = std::variant<
         crypto_handshake,
@@ -647,7 +703,11 @@ using packets = std::variant<
         hid::input,
         stop_application,
         reference_space_changed,
-        recorder_status>;
+        recorder_status,
+        recorder_listing,
+        recorder_transfer_begin,
+        recorder_transfer_chunk,
+        recorder_transfer_end>;
 } // namespace from_headset
 
 namespace to_headset
@@ -867,6 +927,35 @@ struct recorder_control
 	recorder_command_kind command;
 };
 
+// Enumerate the headset's recorder output directory.
+struct recorder_list
+{
+	uint64_t request_id;
+};
+
+// Start sending a recording to the host, or -- when request_id matches a
+// transfer that is already running -- re-pace that transfer without restarting
+// it, in which case name and offset are ignored.
+//
+// Only name is ever sent; the host never names a path on the headset. chunk_size
+// and chunk_interval_ms are the airtime budget: the server picks a small chunk
+// and a nonzero interval while video is streaming, and full-rate values when the
+// link is idle.
+struct recorder_pull
+{
+	uint64_t request_id;
+	std::string name;
+	uint64_t offset;
+	uint32_t chunk_size;
+	uint32_t chunk_interval_ms;
+};
+
+// Abandon a running transfer. The headset answers with recorder_transfer_end.
+struct recorder_pull_cancel
+{
+	uint64_t request_id;
+};
+
 using packets = std::variant<
         crypto_handshake,
         pin_check_2,
@@ -886,6 +975,9 @@ using packets = std::variant<
         application_list,
         application_icon,
         running_applications,
-        recorder_control>;
+        recorder_control,
+        recorder_list,
+        recorder_pull,
+        recorder_pull_cancel>;
 } // namespace to_headset
 } // namespace wivrn

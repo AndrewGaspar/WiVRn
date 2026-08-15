@@ -56,4 +56,79 @@ int main()
 	from_headset::headset_info_packet info{};
 	info.recorder_control = true;
 	assert(round_trip(info).recorder_control);
+
+	to_headset::packets list_request = to_headset::recorder_list{.request_id = 7};
+	assert(std::get<to_headset::recorder_list>(round_trip(list_request)).request_id == 7);
+
+	to_headset::packets pull_request = to_headset::recorder_pull{
+	        .request_id = 8,
+	        .name = "hypxr-20260814-163301-123.mp4",
+	        .offset = 4096,
+	        .chunk_size = 16384,
+	        .chunk_interval_ms = 40,
+	};
+	auto pull_result = std::get<to_headset::recorder_pull>(round_trip(pull_request));
+	assert(pull_result.request_id == 8);
+	assert(pull_result.name == "hypxr-20260814-163301-123.mp4");
+	assert(pull_result.offset == 4096);
+	assert(pull_result.chunk_size == 16384);
+	assert(pull_result.chunk_interval_ms == 40);
+
+	to_headset::packets cancel_request = to_headset::recorder_pull_cancel{.request_id = 9};
+	assert(std::get<to_headset::recorder_pull_cancel>(round_trip(cancel_request)).request_id == 9);
+
+	from_headset::packets listing = from_headset::recorder_listing{
+	        .request_id = 10,
+	        .result = recorder_result::ok,
+	        .detail = "2 recordings",
+	        .entries = {
+	                {.name = "hypxr-20260814-163301-123.mp4", .size = 1234, .modified_s = 1786000000, .complete = true},
+	                {.name = "hypxr-20260815-100000-000.mp4.partial", .size = 42, .modified_s = 1786000100, .complete = false},
+	        },
+	};
+	auto listing_result = std::get<from_headset::recorder_listing>(round_trip(listing));
+	assert(listing_result.request_id == 10);
+	assert(listing_result.entries.size() == 2);
+	assert(listing_result.entries[0].name == "hypxr-20260814-163301-123.mp4");
+	assert(listing_result.entries[0].size == 1234);
+	assert(listing_result.entries[0].modified_s == 1786000000);
+	assert(listing_result.entries[0].complete);
+	assert(not listing_result.entries[1].complete);
+
+	from_headset::packets begin = from_headset::recorder_transfer_begin{
+	        .request_id = 11,
+	        .result = recorder_result::ok,
+	        .detail = "sending",
+	        .size = 1 << 20,
+	        .offset = 1 << 10,
+	        .modified_s = 1786000000,
+	};
+	auto begin_result = std::get<from_headset::recorder_transfer_begin>(round_trip(begin));
+	assert(begin_result.size == 1 << 20);
+	assert(begin_result.offset == 1 << 10);
+
+	from_headset::packets chunk = from_headset::recorder_transfer_chunk{
+	        .request_id = 12,
+	        .offset = 64,
+	        .data = {1, 2, 3, 4, 5},
+	};
+	auto chunk_result = std::get<from_headset::recorder_transfer_chunk>(round_trip(chunk));
+	assert(chunk_result.offset == 64);
+	assert((chunk_result.data == std::vector<uint8_t>{1, 2, 3, 4, 5}));
+
+	recorder_digest digest{};
+	digest[0] = 0xab;
+	digest[31] = 0xcd;
+	from_headset::packets end = from_headset::recorder_transfer_end{
+	        .request_id = 13,
+	        .result = recorder_result::ok,
+	        .detail = "complete",
+	        .size = 1 << 20,
+	        .sha256 = digest,
+	        .digest_valid = true,
+	};
+	auto end_result = std::get<from_headset::recorder_transfer_end>(round_trip(end));
+	assert(end_result.size == 1 << 20);
+	assert(end_result.sha256 == digest);
+	assert(end_result.digest_valid);
 }
