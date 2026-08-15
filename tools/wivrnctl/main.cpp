@@ -17,12 +17,20 @@
  */
 
 #include <CLI/CLI.hpp>
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <format>
+#include <iostream>
 #include <ranges>
+#include <string>
 #include <string_view>
 #include <systemd/sd-bus.h>
+#include <tuple>
 #include <type_traits>
+#include <vector>
 
 struct deleter
 {
@@ -73,6 +81,37 @@ sd_bus_message_ptr call_method(const sd_bus_ptr & bus, const char * member, cons
 		throw e;
 	}
 	return sd_bus_message_ptr(msg);
+}
+
+// Same, for a call that legitimately runs for as long as a file transfer takes.
+// The server drops the request itself if the transfer stalls, so the caller only
+// needs a timeout large enough not to be the one that gives up first.
+template <typename... Args>
+sd_bus_message_ptr call_slow_method(const sd_bus_ptr & bus, uint64_t timeout_usec, const char * member, const char * signature, Args &&... args)
+{
+	sd_bus_message * raw = nullptr;
+	int ret = sd_bus_message_new_method_call(bus.get(), &raw, destination, path, interface, member);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), std::string("cannot build a call to ") + member);
+	sd_bus_message_ptr msg(raw);
+
+	if (signature and *signature)
+	{
+		ret = sd_bus_message_append(msg.get(), signature, std::forward<Args>(args)...);
+		if (ret < 0)
+			throw std::system_error(-ret, std::system_category(), std::string("cannot build a call to ") + member);
+	}
+
+	sd_bus_error error = SD_BUS_ERROR_NULL;
+	sd_bus_message * reply = nullptr;
+	ret = sd_bus_call(bus.get(), msg.get(), timeout_usec, &error, &reply);
+	if (ret < 0)
+	{
+		std::runtime_error e(std::string("call to ") + member + " failed: " + (error.message ? error.message : strerror(-ret)));
+		sd_bus_error_free(&error);
+		throw e;
+	}
+	return sd_bus_message_ptr(reply);
 }
 
 sd_bus_message_ptr get_property(const sd_bus_ptr & bus, const char * member, const char * signature)
@@ -348,6 +387,181 @@ void recorder(std::string_view command)
 		std::cout << "output: " << output << std::endl;
 }
 
+struct recording
+{
+	std::string name;
+	uint64_t size;
+	int64_t modified;
+	bool complete;
+};
+
+std::vector<recording> get_recordings(const sd_bus_ptr & bus)
+{
+	auto msg = call_method(bus, "RecorderList", "");
+
+	int ret = sd_bus_message_enter_container(msg.get(), 'a', "(stxb)");
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), "Failed to read the recording list");
+
+	std::vector<recording> values;
+	while (true)
+	{
+		char * name;
+		uint64_t size;
+		int64_t modified;
+		int complete;
+		ret = sd_bus_message_read(msg.get(), "(stxb)", &name, &size, &modified, &complete);
+		if (ret == 0)
+			break;
+		if (ret < 0)
+			throw std::system_error(-ret, std::system_category(), "Failed to read a recording entry");
+
+		values.emplace_back(name, size, modified, complete != 0);
+	}
+
+	return values;
+}
+
+std::string format_size(uint64_t bytes)
+{
+	static const char * units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+
+	double value = double(bytes);
+	size_t unit = 0;
+	while (value >= 1024 and unit + 1 < std::size(units))
+	{
+		value /= 1024;
+		++unit;
+	}
+
+	if (unit == 0)
+		return std::format("{} {}", bytes, units[unit]);
+	return std::format("{:.1f} {}", value, units[unit]);
+}
+
+std::string format_timestamp(int64_t seconds)
+{
+	if (seconds == 0)
+		return "Unknown";
+
+	std::time_t time = std::time_t(seconds);
+	std::tm local{};
+	localtime_r(&time, &local);
+
+	char buffer[32];
+	if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local) == 0)
+		return "Unknown";
+	return buffer;
+}
+
+void recorder_list()
+{
+	auto values = get_recordings(get_user_bus());
+
+	if (values.empty())
+	{
+		std::cout << "No recording on the headset" << std::endl;
+		return;
+	}
+
+	std::vector<std::tuple<std::string, std::string, std::string, std::string>> rows;
+	for (const auto & value: values)
+		rows.emplace_back(value.name, format_size(value.size), format_timestamp(value.modified), value.complete ? "complete" : "in progress");
+
+	print_table({"Recording", "Size", "Modified", "State"}, rows);
+}
+
+// The sidecar the recorder writes next to a finished capture
+std::string sidecar_of(const std::string & name)
+{
+	if (not name.ends_with(".mp4"))
+		return {};
+	return name.substr(0, name.size() - 4) + ".json";
+}
+
+std::filesystem::path default_output_directory()
+{
+	const char * home = getenv("HOME");
+	if (not home or not *home)
+		throw std::runtime_error("cannot determine the default output directory, pass --out");
+
+	return std::filesystem::path(home) / "Videos";
+}
+
+// A transfer is bounded by the server's stall timeout, not by this one
+constexpr uint64_t pull_timeout_usec = uint64_t(24) * 3600 * 1000000;
+
+uint64_t pull_one(const sd_bus_ptr & bus, const std::string & name, const std::string & directory, bool while_streaming)
+{
+	auto response = call_slow_method(bus, pull_timeout_usec, "RecorderPull", "ssb", name.c_str(), directory.c_str(), int(while_streaming));
+
+	const char * output;
+	uint64_t size;
+	const char * sha256;
+	int ret = sd_bus_message_read(response.get(), "sts", &output, &size, &sha256);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), "failed to read the transfer result");
+
+	std::cout << "pulled " << format_size(size) << " to " << output << std::endl;
+	std::cout << "sha256: " << sha256 << std::endl;
+	return size;
+}
+
+void recorder_pull(std::string name, bool latest, std::string directory, bool while_streaming)
+{
+	if (name.empty() and not latest)
+		throw std::runtime_error("give a recording name, or --latest");
+
+	auto bus = get_user_bus();
+
+	if (directory.empty())
+		directory = default_output_directory().string();
+
+	auto recordings = get_recordings(bus);
+	if (latest)
+	{
+		const recording * newest = nullptr;
+		for (const auto & value: recordings)
+		{
+			if (not value.complete)
+				continue;
+			if (not newest or std::tie(value.modified, value.name) > std::tie(newest->modified, newest->name))
+				newest = &value;
+		}
+
+		if (not newest)
+			throw std::runtime_error("no finished recording on the headset");
+		name = newest->name;
+	}
+
+	auto entry = std::ranges::find_if(recordings, [&](const recording & value) { return value.name == name; });
+	if (entry == recordings.end())
+		throw std::runtime_error("no recording named " + name + " on the headset");
+	if (not entry->complete)
+		throw std::runtime_error(name + " is still being recorded; stop the recorder first");
+
+	std::cout << "pulling " << name << " (" << format_size(entry->size) << ")";
+	if (while_streaming)
+		std::cout << " at a throttled rate while the session streams";
+	std::cout << std::endl;
+
+	pull_one(bus, name, directory, while_streaming);
+
+	// The sidecar is small and only interesting next to its recording
+	auto sidecar = sidecar_of(name);
+	if (sidecar.empty())
+		return;
+
+	try
+	{
+		pull_one(bus, sidecar, directory, while_streaming);
+	}
+	catch (const std::exception & e)
+	{
+		std::cerr << "sidecar not pulled: " << e.what() << std::endl;
+	}
+}
+
 int main(int argc, char ** argv)
 {
 	CLI::App app;
@@ -403,6 +617,21 @@ int main(int argc, char ** argv)
 	        ->callback([]() { recorder("stop"); });
 	recorder_command->add_subcommand("status", "Show recorder state")
 	        ->callback([]() { recorder("status"); });
+
+	recorder_command->add_subcommand("list", "List recordings on the headset")
+	        ->callback(recorder_list);
+
+	std::string pull_name;
+	std::string pull_output;
+	bool pull_latest = false;
+	bool pull_while_streaming = false;
+	auto pull_command = recorder_command->add_subcommand("pull", "Transfer a recording from the headset")
+	                            ->callback([&]() { recorder_pull(pull_name, pull_latest, pull_output, pull_while_streaming); });
+	pull_command->add_option("[RECORDING]", pull_name, "Recording to transfer, from the list subcommand");
+	pull_command->add_flag("--latest", pull_latest, "Transfer the most recent finished recording")
+	        ->excludes(pull_command->get_option("[RECORDING]"));
+	pull_command->add_option("--out,-o", pull_output, "Directory to write to (default: ~/Videos)");
+	pull_command->add_flag("--while-streaming", pull_while_streaming, "Transfer during an active session, throttled to leave airtime for video");
 
 	std::string tab_name;
 	app.add_subcommand("tab", "Show or set current tab on headset")
