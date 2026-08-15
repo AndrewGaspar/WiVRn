@@ -16,6 +16,8 @@
 #include "driver/wivrn_connection.h"
 #include "exit_codes.h"
 #include "ipc_server_cb.h"
+#include "hypxr_recording_name.h"
+#include "hypxr_sha256.h"
 #include "protocol_version.h"
 #include "start_application.h"
 #include "utils/overloaded.h"
@@ -238,16 +240,32 @@ struct pending_recorder_request
 	guint timeout_source;
 };
 
+// A transfer legitimately takes minutes, so it is bounded by silence rather
+// than by total duration: the driver reports progress and re-arms this.
+struct pending_recorder_pull
+{
+	GDBusMethodInvocation * invocation;
+	guint timeout_source;
+	std::string name;
+	std::filesystem::path temporary;
+	std::filesystem::path destination;
+};
+
 std::unordered_map<uint64_t, pending_recorder_request> pending_recorder_requests;
+std::unordered_map<uint64_t, pending_recorder_request> pending_recorder_lists;
+std::unordered_map<uint64_t, pending_recorder_pull> pending_recorder_pulls;
 uint64_t next_recorder_request_id = 1;
 constexpr size_t max_pending_recorder_requests = 16;
 constexpr guint recorder_request_timeout_ms = 5000;
+constexpr guint recorder_pull_stall_timeout_ms = 30000;
 // Refreshed from the configuration when a headset connects
 inhibit_policy inhibit = inhibit_policy::session;
 
 void update_inhibitors();
 void set_inhibitors_connected(bool connected);
 void fail_pending_recorder_requests(const char * error_name, const char * message);
+const char * recorder_error_name(wivrn::recorder_result result);
+guint arm_recorder_pull_timeout(uint64_t request_id);
 
 gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data);
 void stop_listening();
@@ -700,6 +718,104 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   }
 			                   g_object_unref(invocation);
 		                   },
+		                   [&](const wivrn::from_headset::recorder_listing & listing) {
+			                   auto it = pending_recorder_lists.find(listing.request_id);
+			                   if (it == pending_recorder_lists.end())
+			                   {
+				                   std::cerr << "Ignoring recorder listing for unknown request " << listing.request_id << std::endl;
+				                   return;
+			                   }
+
+			                   auto invocation = it->second.invocation;
+			                   g_source_remove(it->second.timeout_source);
+			                   pending_recorder_lists.erase(it);
+
+			                   if (listing.result != recorder_result::ok)
+			                   {
+				                   g_dbus_method_invocation_return_dbus_error(invocation, recorder_error_name(listing.result), listing.detail.c_str());
+			                   }
+			                   else
+			                   {
+				                   GVariantBuilder builder;
+				                   g_variant_builder_init(&builder, G_VARIANT_TYPE("a(stxb)"));
+				                   for (const auto & entry: listing.entries)
+					                   g_variant_builder_add(&builder, "(stxb)", entry.name.c_str(), guint64(entry.size), gint64(entry.modified_s), gboolean(entry.complete));
+
+				                   g_dbus_method_invocation_return_value(invocation, g_variant_new("(a(stxb))", &builder));
+			                   }
+			                   g_object_unref(invocation);
+		                   },
+		                   [&](const from_monado::recorder_pull_progress & progress) {
+			                   // Every report of progress buys the transfer another stall timeout
+			                   auto it = pending_recorder_pulls.find(progress.request_id);
+			                   if (it == pending_recorder_pulls.end())
+				                   return;
+
+			                   g_source_remove(it->second.timeout_source);
+			                   it->second.timeout_source = arm_recorder_pull_timeout(progress.request_id);
+		                   },
+		                   [&](const from_monado::recorder_pull_result & result) {
+			                   auto it = pending_recorder_pulls.find(result.request_id);
+			                   if (it == pending_recorder_pulls.end())
+			                   {
+				                   std::cerr << "Ignoring recorder transfer result for unknown request " << result.request_id << std::endl;
+				                   return;
+			                   }
+
+			                   auto pending = std::move(it->second);
+			                   g_source_remove(pending.timeout_source);
+			                   pending_recorder_pulls.erase(it);
+
+			                   auto fail = [&](const char * error_name, const std::string & message) {
+				                   g_dbus_method_invocation_return_dbus_error(pending.invocation, error_name, message.c_str());
+				                   g_object_unref(pending.invocation);
+			                   };
+
+			                   // The partial download survives every failure below except a checksum
+			                   // mismatch, so an interrupted pull resumes instead of starting over.
+			                   if (result.result != recorder_result::ok)
+				                   return fail(recorder_error_name(result.result), result.detail);
+
+			                   if (not result.digest_valid)
+				                   return fail("io.github.wivrn.Server.RecorderChecksumMismatch", "the headset did not report a checksum");
+
+			                   std::error_code error;
+			                   const auto written = std::filesystem::file_size(pending.temporary, error);
+			                   if (error)
+				                   return fail("io.github.wivrn.Server.RecorderInternalError", "cannot read " + pending.temporary.string() + ": " + error.message());
+
+			                   if (written != result.size)
+				                   return fail("io.github.wivrn.Server.RecorderChecksumMismatch",
+				                               "downloaded " + std::to_string(written) + " bytes, the headset sent " + std::to_string(result.size));
+
+			                   wivrn::sha256_digest digest;
+			                   try
+			                   {
+				                   digest = sha256_of_file(pending.temporary.string());
+			                   }
+			                   catch (const std::exception & e)
+			                   {
+				                   return fail("io.github.wivrn.Server.RecorderInternalError", e.what());
+			                   }
+
+			                   if (digest != result.sha256)
+			                   {
+				                   // Refusing to keep bytes we cannot vouch for: the next pull starts over
+				                   std::filesystem::remove(pending.temporary, error);
+				                   return fail("io.github.wivrn.Server.RecorderChecksumMismatch",
+				                               "checksum mismatch for " + pending.name + ", the partial download was discarded");
+			                   }
+
+			                   std::filesystem::rename(pending.temporary, pending.destination, error);
+			                   if (error)
+				                   return fail("io.github.wivrn.Server.RecorderInternalError",
+				                               "cannot rename " + pending.temporary.string() + ": " + error.message());
+
+			                   g_dbus_method_invocation_return_value(
+			                           pending.invocation,
+			                           g_variant_new("(sts)", pending.destination.c_str(), guint64(written), wivrn::to_hex(digest).c_str()));
+			                   g_object_unref(pending.invocation);
+		                   },
 		           },
 		           *packet);
 	}
@@ -782,36 +898,87 @@ gboolean on_handle_quit(WivrnServer * skeleton, GDBusMethodInvocation * invocati
 
 void fail_pending_recorder_requests(const char * error_name, const char * message)
 {
-	for (auto & [request_id, pending]: pending_recorder_requests)
+	for (auto * requests: {&pending_recorder_requests, &pending_recorder_lists})
+	{
+		for (auto & [request_id, pending]: *requests)
+		{
+			g_source_remove(pending.timeout_source);
+			g_dbus_method_invocation_return_dbus_error(pending.invocation, error_name, message);
+			g_object_unref(pending.invocation);
+		}
+		requests->clear();
+	}
+
+	// The partially downloaded file is deliberately kept: the next pull resumes
+	// from where this one stopped. Only the final name is ever completed, and
+	// only after the checksum matches.
+	for (auto & [request_id, pending]: pending_recorder_pulls)
 	{
 		g_source_remove(pending.timeout_source);
 		g_dbus_method_invocation_return_dbus_error(pending.invocation, error_name, message);
 		g_object_unref(pending.invocation);
 	}
-	pending_recorder_requests.clear();
+	pending_recorder_pulls.clear();
 }
 
-gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocation * invocation, const gchar * command, gpointer user_data)
+// Completes the invocation with an error and returns false when the recorder
+// cannot be reached at all.
+bool recorder_reachable(GDBusMethodInvocation * invocation)
 {
 	if (enc_state == wivrn_connection::encryption_state::disabled)
 	{
 		g_dbus_method_invocation_return_dbus_error(
 		        invocation, "io.github.wivrn.Server.RecorderEncryptionRequired", "recorder control requires an encrypted headset connection");
-		return G_SOURCE_CONTINUE;
+		return false;
 	}
 
 	if (not headset_is_connected)
 	{
 		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", "no headset is connected");
-		return G_SOURCE_CONTINUE;
+		return false;
 	}
 
 	if (not recorder_control_supported)
 	{
 		g_dbus_method_invocation_return_dbus_error(
 		        invocation, "io.github.wivrn.Server.RecorderUnsupported", "connected headset does not support recorder control");
-		return G_SOURCE_CONTINUE;
+		return false;
 	}
+
+	return true;
+}
+
+uint64_t allocate_recorder_request_id()
+{
+	uint64_t request_id;
+	do
+	{
+		request_id = next_recorder_request_id++;
+	} while (request_id == 0 or
+	         pending_recorder_requests.contains(request_id) or
+	         pending_recorder_lists.contains(request_id) or
+	         pending_recorder_pulls.contains(request_id));
+
+	return request_id;
+}
+
+const char * recorder_error_name(recorder_result result)
+{
+	switch (result)
+	{
+		case recorder_result::unsupported:
+			return "io.github.wivrn.Server.RecorderUnsupported";
+		case recorder_result::rejected:
+			return "io.github.wivrn.Server.RecorderRejected";
+		default:
+			return "io.github.wivrn.Server.RecorderInternalError";
+	}
+}
+
+gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocation * invocation, const gchar * command, gpointer user_data)
+{
+	if (not recorder_reachable(invocation))
+		return G_SOURCE_CONTINUE;
 
 	if (pending_recorder_requests.size() >= max_pending_recorder_requests)
 	{
@@ -828,11 +995,7 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 		return G_SOURCE_CONTINUE;
 	}
 
-	uint64_t request_id;
-	do
-	{
-		request_id = next_recorder_request_id++;
-	} while (request_id == 0 or pending_recorder_requests.contains(request_id));
+	const uint64_t request_id = allocate_recorder_request_id();
 	auto timeout_source = g_timeout_add_full(
 	        G_PRIORITY_DEFAULT,
 	        recorder_request_timeout_ms,
@@ -867,6 +1030,189 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 		auto it = pending_recorder_requests.find(request_id);
 		g_source_remove(it->second.timeout_source);
 		pending_recorder_requests.erase(it);
+		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", e.what());
+		g_object_unref(invocation);
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+gboolean on_handle_recorder_list(WivrnServer * skeleton, GDBusMethodInvocation * invocation, gpointer user_data)
+{
+	if (not recorder_reachable(invocation))
+		return G_SOURCE_CONTINUE;
+
+	if (pending_recorder_lists.size() >= max_pending_recorder_requests)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderBusy", "too many recorder commands are awaiting responses");
+		return G_SOURCE_CONTINUE;
+	}
+
+	const uint64_t request_id = allocate_recorder_request_id();
+	auto timeout_source = g_timeout_add_full(
+	        G_PRIORITY_DEFAULT,
+	        recorder_request_timeout_ms,
+	        [](gpointer data) {
+		        const auto request_id = *static_cast<uint64_t *>(data);
+		        auto it = pending_recorder_lists.find(request_id);
+		        if (it == pending_recorder_lists.end())
+			        return G_SOURCE_REMOVE;
+
+		        auto invocation = it->second.invocation;
+		        pending_recorder_lists.erase(it);
+		        g_dbus_method_invocation_return_dbus_error(
+		                invocation, "io.github.wivrn.Server.RecorderTimeout", "headset did not answer recorder command in time");
+		        g_object_unref(invocation);
+		        return G_SOURCE_REMOVE;
+	        },
+	        new uint64_t(request_id),
+	        [](gpointer data) { delete static_cast<uint64_t *>(data); });
+
+	pending_recorder_lists.emplace(
+	        request_id,
+	        pending_recorder_request{
+	                .invocation = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation)),
+	                .timeout_source = timeout_source,
+	        });
+	try
+	{
+		wivrn_ipc_socket_main_loop->send(to_headset::recorder_list{.request_id = request_id});
+	}
+	catch (const std::exception & e)
+	{
+		auto it = pending_recorder_lists.find(request_id);
+		g_source_remove(it->second.timeout_source);
+		pending_recorder_lists.erase(it);
+		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", e.what());
+		g_object_unref(invocation);
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+// A transfer only fails on silence, not on duration; every progress report from
+// the driver re-arms this.
+guint arm_recorder_pull_timeout(uint64_t request_id)
+{
+	return g_timeout_add_full(
+	        G_PRIORITY_DEFAULT,
+	        recorder_pull_stall_timeout_ms,
+	        [](gpointer data) {
+		        const auto request_id = *static_cast<uint64_t *>(data);
+		        auto it = pending_recorder_pulls.find(request_id);
+		        if (it == pending_recorder_pulls.end())
+			        return G_SOURCE_REMOVE;
+
+		        auto invocation = it->second.invocation;
+		        pending_recorder_pulls.erase(it);
+		        g_dbus_method_invocation_return_dbus_error(
+		                invocation, "io.github.wivrn.Server.RecorderTimeout", "the transfer stalled; the partial download was kept and the next pull resumes it");
+		        g_object_unref(invocation);
+
+		        // Stop the headset from trickling into a download nobody is waiting for
+		        try
+		        {
+			        wivrn_ipc_socket_main_loop->send(to_monado::recorder_pull_cancel{.request_id = request_id});
+		        }
+		        catch (const std::exception & e)
+		        {
+			        std::cerr << "Cannot cancel stalled recorder transfer: " << e.what() << std::endl;
+		        }
+		        return G_SOURCE_REMOVE;
+	        },
+	        new uint64_t(request_id),
+	        [](gpointer data) { delete static_cast<uint64_t *>(data); });
+}
+
+gboolean on_handle_recorder_pull(WivrnServer * skeleton,
+                                 GDBusMethodInvocation * invocation,
+                                 const gchar * name,
+                                 const gchar * output_directory,
+                                 gboolean while_streaming,
+                                 gpointer user_data)
+{
+	if (not recorder_reachable(invocation))
+		return G_SOURCE_CONTINUE;
+
+	// The host only ever names a recording. Everything else -- paths, dot
+	// segments, in-progress captures -- is refused before the request is sent.
+	if (not wivrn::is_valid_recording_name(name))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderName", "not a recording name");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (not pending_recorder_pulls.empty())
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderBusy", "another recording is already being transferred");
+		return G_SOURCE_CONTINUE;
+	}
+
+	std::filesystem::path directory = output_directory and *output_directory
+	                                          ? std::filesystem::path(output_directory)
+	                                          : std::filesystem::path(g_get_home_dir()) / "Videos";
+	if (not directory.is_absolute())
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderOutput", "output directory must be an absolute path");
+		return G_SOURCE_CONTINUE;
+	}
+
+	const std::filesystem::path destination = directory / std::string(name);
+	const std::filesystem::path temporary = directory / ("." + std::string(name) + ".part");
+
+	std::error_code error;
+	std::filesystem::create_directories(directory, error);
+	if (not std::filesystem::is_directory(directory))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation,
+		        "io.github.wivrn.Server.InvalidRecorderOutput",
+		        ("cannot create " + directory.string() + ": " + error.message()).c_str());
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (std::filesystem::exists(destination))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderExists", (destination.string() + " already exists").c_str());
+		return G_SOURCE_CONTINUE;
+	}
+
+	// An interrupted download is resumed rather than restarted; the headset
+	// hashes the whole file anyway, so a stale partial can only fail the
+	// checksum, never produce a bad recording.
+	uint64_t offset = 0;
+	if (std::filesystem::is_regular_file(temporary))
+		offset = std::filesystem::file_size(temporary, error);
+
+	const uint64_t request_id = allocate_recorder_request_id();
+	pending_recorder_pulls.emplace(
+	        request_id,
+	        pending_recorder_pull{
+	                .invocation = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation)),
+	                .timeout_source = arm_recorder_pull_timeout(request_id),
+	                .name = name,
+	                .temporary = temporary,
+	                .destination = destination,
+	        });
+
+	try
+	{
+		wivrn_ipc_socket_main_loop->send(to_monado::recorder_pull{
+		        .request_id = request_id,
+		        .name = name,
+		        .destination = temporary.string(),
+		        .offset = offset,
+		        .while_streaming = bool(while_streaming),
+		});
+	}
+	catch (const std::exception & e)
+	{
+		auto it = pending_recorder_pulls.find(request_id);
+		g_source_remove(it->second.timeout_source);
+		pending_recorder_pulls.erase(it);
 		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.RecorderUnavailable", e.what());
 		g_object_unref(invocation);
 	}
@@ -1096,6 +1442,8 @@ void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer
 	                 NULL);
 
 	g_signal_connect(dbus_server, "handle-recorder-command", G_CALLBACK(on_handle_recorder_command), NULL);
+	g_signal_connect(dbus_server, "handle-recorder-list", G_CALLBACK(on_handle_recorder_list), NULL);
+	g_signal_connect(dbus_server, "handle-recorder-pull", G_CALLBACK(on_handle_recorder_pull), NULL);
 
 	g_signal_connect(dbus_server,
 	                 "handle-revoke-key",

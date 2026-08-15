@@ -48,4 +48,7 @@ public:
 
 std::string to_hex(const sha256_digest & digest);
 
+// Digest of the whole content of a file. Throws on an I/O failure.
+sha256_digest sha256_of_file(const std::string & path);
+
 } // namespace wivrn

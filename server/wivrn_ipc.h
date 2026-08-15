@@ -55,6 +55,27 @@ struct server_error
 	std::string message;
 };
 
+// A recording transfer is still making progress; the main loop uses this to
+// re-arm the watchdog of a request that legitimately takes minutes.
+struct recorder_pull_progress
+{
+	uint64_t request_id;
+	uint64_t transferred;
+	uint64_t total;
+};
+
+// A recording transfer finished, for any reason. size is what the driver
+// actually wrote to the destination file.
+struct recorder_pull_result
+{
+	uint64_t request_id;
+	wivrn::recorder_result result;
+	std::string detail;
+	uint64_t size;
+	wivrn::recorder_digest sha256;
+	bool digest_valid;
+};
+
 using packets = std::variant<
         wivrn::from_headset::headset_info_packet,
         wivrn::from_headset::settings_changed,
@@ -62,6 +83,9 @@ using packets = std::variant<
         wivrn::from_headset::stream_tab_changed,
         wivrn::from_headset::battery,
         wivrn::from_headset::recorder_status,
+        wivrn::from_headset::recorder_listing,
+        recorder_pull_progress,
+        recorder_pull_result,
         headset_connected,
         headset_disconnected,
         headset_wear,
@@ -81,7 +105,33 @@ struct set_bitrate
 	uint32_t bitrate_bps;
 };
 
-using packets = std::variant<stop, disconnect, set_bitrate, wivrn::to_headset::stream_tab_change, wivrn::to_headset::recorder_control>;
+// Pull a recording to destination, a host path the main loop owns. The headset
+// is only ever told the bare name; destination never leaves this process pair.
+// The driver, not the main loop, decides the pacing: it is the process that
+// knows whether video is going out right now.
+struct recorder_pull
+{
+	uint64_t request_id;
+	std::string name;
+	std::string destination;
+	uint64_t offset;
+	bool while_streaming;
+};
+
+struct recorder_pull_cancel
+{
+	uint64_t request_id;
+};
+
+using packets = std::variant<
+        stop,
+        disconnect,
+        set_bitrate,
+        wivrn::to_headset::stream_tab_change,
+        wivrn::to_headset::recorder_control,
+        wivrn::to_headset::recorder_list,
+        recorder_pull,
+        recorder_pull_cancel>;
 } // namespace to_monado
 
 extern std::optional<wivrn::typed_socket<wivrn::UnixDatagram, to_monado::packets, from_monado::packets>> wivrn_ipc_socket_monado;

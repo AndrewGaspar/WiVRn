@@ -18,8 +18,12 @@
 
 #include "hypxr_sha256.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <openssl/evp.h>
 #include <stdexcept>
+#include <vector>
 
 wivrn::sha256::sha256()
 {
@@ -55,6 +59,32 @@ wivrn::sha256_digest wivrn::sha256::final()
 		throw std::runtime_error("SHA-256 finalization failed");
 
 	return digest;
+}
+
+wivrn::sha256_digest wivrn::sha256_of_file(const std::string & path)
+{
+	std::FILE * file = std::fopen(path.c_str(), "rb");
+	if (not file)
+		throw std::runtime_error("cannot open " + path + ": " + strerror(errno));
+
+	sha256 digest;
+	std::vector<uint8_t> buffer(1 << 20);
+	while (true)
+	{
+		const size_t got = std::fread(buffer.data(), 1, buffer.size(), file);
+		if (got)
+			digest.update(buffer.data(), got);
+		if (got < buffer.size())
+		{
+			const bool failed = std::ferror(file) != 0;
+			std::fclose(file);
+			if (failed)
+				throw std::runtime_error("cannot read " + path);
+			break;
+		}
+	}
+
+	return digest.final();
 }
 
 std::string wivrn::to_hex(const sha256_digest & digest)

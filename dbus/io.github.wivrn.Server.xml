@@ -34,6 +34,27 @@
 			<arg type="s" name="Detail" direction="out"/>
 			<arg type="s" name="Output" direction="out"/>
 		</method>
+
+		<!-- Recordings on the headset: name, size in bytes, modification time
+		     (seconds since the epoch), and whether the capture is finished.
+		     Only finished recordings can be pulled. -->
+		<method name="RecorderList">
+			<arg type="a(stxb)" name="Recordings" direction="out"/>
+		</method>
+
+		<!-- Transfer one recording to OutputDirectory over the control
+		     connection. Refused while the headset is streaming unless
+		     WhileStreaming is set, in which case the transfer is throttled to
+		     leave airtime for video. Answers when the file has been verified
+		     and put in place. -->
+		<method name="RecorderPull">
+			<arg type="s" name="Name" direction="in"/>
+			<arg type="s" name="OutputDirectory" direction="in"/>
+			<arg type="b" name="WhileStreaming" direction="in"/>
+			<arg type="s" name="Path" direction="out"/>
+			<arg type="t" name="Size" direction="out"/>
+			<arg type="s" name="Sha256" direction="out"/>
+		</method>
 		<method name="RevokeKey">
 			<arg type="s" name="PublicKey"/>
 		</method>

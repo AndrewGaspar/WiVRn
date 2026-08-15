@@ -51,13 +51,18 @@
 #include "xrt/xrt_session.h"
 #include "xrt/xrt_space.h"
 
+#include "hypxr_recording_name.h"
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <fcntl.h>
 #include <magic_enum.hpp>
 #include <multi/comp_multi_interface.h>
 #include <stdexcept>
 #include <string.h>
+#include <unistd.h>
 #include <utility>
 #include <vulkan/vulkan.h>
 
@@ -380,6 +385,10 @@ bool wivrn_session::request_stop()
 void wivrn_session::pause_session()
 {
 	assert(mnd_ipc_server);
+
+	// A half-written download must not survive the disconnect: fail it here so
+	// the main loop drops its pending request and deletes the partial file.
+	abort_recorder_transfer("headset disconnected during the transfer");
 
 	// notify clients about session pause
 
@@ -1122,6 +1131,281 @@ void wivrn_session::operator()(to_headset::stream_tab_change && data)
 void wivrn_session::operator()(to_headset::recorder_control && data)
 {
 	send_control(std::move(data));
+}
+
+void wivrn_session::operator()(to_headset::recorder_list && data)
+{
+	send_control(std::move(data));
+}
+
+namespace
+{
+// Airtime budget for a recording transfer. While video is going out, a bulk
+// transfer must stay a trickle: small chunks with a gap between them, about
+// 400 kB/s. When nothing is being streamed, the link is ours.
+constexpr uint32_t streaming_chunk_size = 16 * 1024;
+constexpr uint32_t streaming_chunk_interval_ms = 40;
+constexpr uint32_t idle_chunk_size = 256 * 1024;
+constexpr uint32_t idle_chunk_interval_ms = 0;
+
+// Video counts as "going out now" for this long after the last frame started
+constexpr int64_t streaming_idle_timeout_ns = 1'000'000'000;
+
+// How often the main loop hears that a transfer is still alive
+constexpr auto progress_report_interval = std::chrono::milliseconds(500);
+} // namespace
+
+void wivrn_session::note_video_sent()
+{
+	last_video_sent_ns.store(os_monotonic_get_ns(), std::memory_order_relaxed);
+}
+
+bool wivrn_session::is_streaming() const
+{
+	const int64_t last = last_video_sent_ns.load(std::memory_order_relaxed);
+	if (last == 0)
+		return false;
+
+	return os_monotonic_get_ns() - last < streaming_idle_timeout_ns;
+}
+
+void wivrn_session::close_recorder_transfer()
+{
+	if (not transfer)
+		return;
+
+	if (transfer->fd >= 0)
+	{
+		::fsync(transfer->fd);
+		::close(transfer->fd);
+	}
+	transfer.reset();
+}
+
+void wivrn_session::abort_recorder_transfer(const std::string & detail)
+{
+	if (not transfer)
+		return;
+
+	const uint64_t request_id = transfer->request_id;
+	const uint64_t size = transfer->position;
+	close_recorder_transfer();
+
+	send_to_main(from_monado::recorder_pull_result{
+	        .request_id = request_id,
+	        .result = recorder_result::internal_error,
+	        .detail = detail,
+	        .size = size,
+	        .sha256 = {},
+	        .digest_valid = false,
+	});
+}
+
+void wivrn_session::send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming)
+{
+	send_control(to_headset::recorder_pull{
+	        .request_id = request_id,
+	        .name = name,
+	        .offset = offset,
+	        .chunk_size = streaming ? streaming_chunk_size : idle_chunk_size,
+	        .chunk_interval_ms = streaming ? streaming_chunk_interval_ms : idle_chunk_interval_ms,
+	});
+}
+
+void wivrn_session::operator()(to_monado::recorder_pull && request)
+{
+	auto fail = [&](recorder_result result, std::string detail) {
+		send_to_main(from_monado::recorder_pull_result{
+		        .request_id = request.request_id,
+		        .result = result,
+		        .detail = std::move(detail),
+		        .size = 0,
+		        .sha256 = {},
+		        .digest_valid = false,
+		});
+	};
+
+	if (transfer)
+		return fail(recorder_result::rejected, "another recording is already being transferred");
+
+	// Defence in depth: the headset checks this too, and it is the side that
+	// actually opens the file.
+	if (not is_valid_recording_name(request.name))
+		return fail(recorder_result::rejected, "not a recording name");
+
+	const bool streaming = is_streaming();
+	if (streaming and not request.while_streaming)
+		return fail(recorder_result::rejected, "headset is streaming; pull after the session goes idle, or pass --while-streaming to trickle");
+
+	int fd = ::open(request.destination.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return fail(recorder_result::internal_error, "cannot open " + request.destination + ": " + strerror(errno));
+
+	// The main loop derived the resume offset from this same file; make the
+	// file match the offset exactly so the download can only ever be contiguous.
+	if (::ftruncate(fd, off_t(request.offset)) != 0 or ::lseek(fd, off_t(request.offset), SEEK_SET) < 0)
+	{
+		const std::string detail = "cannot resume " + request.destination + ": " + strerror(errno);
+		::close(fd);
+		return fail(recorder_result::internal_error, detail);
+	}
+
+	transfer = recorder_transfer{
+	        .request_id = request.request_id,
+	        .name = request.name,
+	        .destination = request.destination,
+	        .fd = fd,
+	        .position = request.offset,
+	        .total = 0,
+	        .streaming_pace = streaming,
+	        .last_report = std::chrono::steady_clock::now(),
+	};
+
+	U_LOG_I("Recorder transfer %lu: %s from %lu (%s)",
+	        (unsigned long)request.request_id,
+	        request.name.c_str(),
+	        (unsigned long)request.offset,
+	        streaming ? "throttled, session is streaming" : "full rate, link is idle");
+
+	try
+	{
+		send_recorder_pull(request.request_id, request.name, request.offset, streaming);
+	}
+	catch (const std::exception & e)
+	{
+		close_recorder_transfer();
+		return fail(recorder_result::internal_error, e.what());
+	}
+}
+
+void wivrn_session::operator()(to_monado::recorder_pull_cancel && request)
+{
+	if (not transfer or transfer->request_id != request.request_id)
+		return;
+
+	try
+	{
+		send_control(to_headset::recorder_pull_cancel{.request_id = request.request_id});
+	}
+	catch (const std::exception & e)
+	{
+		U_LOG_W("Cannot cancel recorder transfer: %s", e.what());
+	}
+
+	// The headset still answers with recorder_transfer_end, but the main loop
+	// has already given up on this request and will ignore it.
+	close_recorder_transfer();
+}
+
+void wivrn_session::operator()(from_headset::recorder_listing && listing)
+{
+	send_to_main(std::move(listing));
+}
+
+void wivrn_session::operator()(from_headset::recorder_transfer_begin && begin)
+{
+	if (not transfer or transfer->request_id != begin.request_id)
+		return;
+
+	if (begin.result != recorder_result::ok)
+	{
+		const uint64_t request_id = transfer->request_id;
+		close_recorder_transfer();
+		send_to_main(from_monado::recorder_pull_result{
+		        .request_id = request_id,
+		        .result = begin.result,
+		        .detail = begin.detail,
+		        .size = 0,
+		        .sha256 = {},
+		        .digest_valid = false,
+		});
+		return;
+	}
+
+	transfer->total = begin.size;
+	send_to_main(from_monado::recorder_pull_progress{
+	        .request_id = transfer->request_id,
+	        .transferred = transfer->position,
+	        .total = transfer->total,
+	});
+}
+
+void wivrn_session::operator()(from_headset::recorder_transfer_chunk && chunk)
+{
+	if (not transfer or transfer->request_id != chunk.request_id)
+		return;
+
+	if (chunk.offset != transfer->position)
+	{
+		abort_recorder_transfer("headset sent chunk at " + std::to_string(chunk.offset) + ", expected " + std::to_string(transfer->position));
+		return;
+	}
+
+	const uint8_t * data = chunk.data.data();
+	size_t remaining = chunk.data.size();
+	while (remaining)
+	{
+		ssize_t written = ::write(transfer->fd, data, remaining);
+		if (written <= 0)
+		{
+			if (errno == EINTR)
+				continue;
+			abort_recorder_transfer("cannot write " + transfer->destination + ": " + strerror(errno));
+			return;
+		}
+		data += written;
+		remaining -= size_t(written);
+		transfer->position += uint64_t(written);
+	}
+
+	// A session can start in the middle of a transfer. Re-pace in place rather
+	// than letting a full-rate download fight the video stream for airtime.
+	const bool streaming = is_streaming();
+	if (streaming != transfer->streaming_pace)
+	{
+		transfer->streaming_pace = streaming;
+		U_LOG_I("Recorder transfer %lu re-paced: %s",
+		        (unsigned long)transfer->request_id,
+		        streaming ? "throttled, session started streaming" : "full rate, streaming stopped");
+		try
+		{
+			send_recorder_pull(transfer->request_id, transfer->name, transfer->position, streaming);
+		}
+		catch (const std::exception & e)
+		{
+			U_LOG_W("Cannot re-pace recorder transfer: %s", e.what());
+		}
+	}
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now - transfer->last_report >= progress_report_interval)
+	{
+		transfer->last_report = now;
+		send_to_main(from_monado::recorder_pull_progress{
+		        .request_id = transfer->request_id,
+		        .transferred = transfer->position,
+		        .total = transfer->total,
+		});
+	}
+}
+
+void wivrn_session::operator()(from_headset::recorder_transfer_end && end)
+{
+	if (not transfer or transfer->request_id != end.request_id)
+		return;
+
+	const uint64_t request_id = transfer->request_id;
+	const uint64_t size = transfer->position;
+	close_recorder_transfer();
+
+	send_to_main(from_monado::recorder_pull_result{
+	        .request_id = request_id,
+	        .result = end.result,
+	        .detail = end.detail,
+	        .size = size,
+	        .sha256 = end.sha256,
+	        .digest_valid = end.digest_valid,
+	});
 }
 
 struct refresh_rate_adjuster
