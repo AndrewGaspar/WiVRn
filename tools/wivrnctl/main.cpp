@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <systemd/sd-bus.h>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -365,9 +366,16 @@ void disconnect()
 	call_method(get_user_bus(), "Disconnect", "");
 }
 
-void recorder(std::string_view command)
+struct recorder_response
 {
-	auto response = call_method(get_user_bus(), "RecorderCommand", "s", command.data());
+	std::string state;
+	std::string detail;
+	std::string output;
+};
+
+recorder_response recorder_command(const sd_bus_ptr & bus, const char * command)
+{
+	auto response = call_method(bus, "RecorderCommand", "s", command);
 
 	const char * state;
 	const char * detail;
@@ -376,15 +384,42 @@ void recorder(std::string_view command)
 	if (ret < 0)
 		throw std::system_error(-ret, std::system_category(), "failed to read recorder response");
 
-	if (command == "start" and std::string_view(state) == "requesting_consent")
+	return {state, detail, output};
+}
+
+void recorder(const char * command)
+{
+	auto bus = get_user_bus();
+	auto response = recorder_command(bus, command);
+
+	// Stopping is asynchronous: the muxer is still finishing and the capture
+	// still carries its ".partial" name. Wait for the recorder to settle so the
+	// path reported here is the file that ends up on the headset.
+	if (std::string_view(command) == "stop")
+	{
+		using namespace std::chrono_literals;
+		constexpr auto poll_interval = 200ms;
+		constexpr int poll_attempts = 50;
+
+		for (int i = 0; i < poll_attempts and response.state == "stopping"; ++i)
+		{
+			std::this_thread::sleep_for(poll_interval);
+			response = recorder_command(bus, "status");
+		}
+
+		if (response.state == "stopping")
+			std::cerr << "the recorder is still finalizing; run 'wivrnctl recorder status' for the final file" << std::endl;
+	}
+
+	if (std::string_view(command) == "start" and response.state == "requesting_consent")
 		std::cout << "waiting for headset consent" << std::endl;
 	else
-		std::cout << state << std::endl;
+		std::cout << response.state << std::endl;
 
-	if (*detail)
-		std::cout << detail << std::endl;
-	if (*output)
-		std::cout << "output: " << output << std::endl;
+	if (not response.detail.empty())
+		std::cout << response.detail << std::endl;
+	if (not response.output.empty())
+		std::cout << "output: " << response.output << std::endl;
 }
 
 struct recording
