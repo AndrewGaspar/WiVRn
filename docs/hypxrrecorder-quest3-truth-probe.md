@@ -183,9 +183,16 @@ to the host, and the client does not pin a long-lived host key.
 ### Protocol compatibility
 
 The list and pull messages are new protocol alternatives, so the protocol
-version hash changed. A client and a server from different sides of this change
-refuse each other at the handshake with an incompatible-version error. Deploy
-the APK and the host server as a pair.
+version hash changed:
+
+| Tree | `wivrn::protocol_version` |
+|---|---|
+| Recorder control only (`1f4b5eda`) | `0x9c52e80c7d1e13a6` |
+| With list and pull | `0x593b34ecc1a02b60` |
+
+A client and a server from different sides of this change refuse each other at
+the handshake with an incompatible-version error. Deploy the APK and the host
+server as a pair.
 
 ## ADB fallback controls
 
