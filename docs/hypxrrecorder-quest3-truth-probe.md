@@ -61,6 +61,14 @@ the control request and launches the dedicated consent Activity. It does not
 mean capture has started. Use `status`; only a `recording` state confirms that
 the encoder and MediaProjection session reached the active state.
 
+`stop` waits for the recorder to settle before it prints anything, so the
+`output:` path it reports is the finished `.mp4` and not the `.mp4.partial`
+name the muxer was still writing when the command was accepted. If the
+recorder has not settled within ten seconds, `stop` says so instead of
+reporting a path; poll `wivrnctl recorder status` for the final file. While a
+capture is running, `status` deliberately reports the `.partial` path: that is
+the file that exists at that moment, and the one a crash would leave behind.
+
 The command travels over the paired WiVRn TCP control connection. The server
 correlates each request with the headset response and returns a nonzero exit
 status for a disconnected headset, an APK without recorder support, disabled
@@ -91,9 +99,93 @@ Android provider; it does not deliver a recorder Intent to, relaunch, or
 foreground the immersive `MainActivity`. Only the unavoidable consent Activity
 and Horizon's system UI displace XR focus.
 
-This channel controls and queries capture only. Completed videos remain on the
-headset. ADB is still required by the current probe to pull recordings or read
-device logs.
+ADB is still required to read device logs, and to install a development APK.
+It is no longer required to get recordings off the headset.
+
+## Transferring recordings
+
+```sh
+wivrnctl recorder list
+wivrnctl recorder pull hypxr-20260814-163301-123.mp4
+wivrnctl recorder pull --latest --out ~/Videos/vr
+wivrnctl recorder pull --latest --while-streaming
+```
+
+`list` shows every capture in the recorder output directory with its size,
+modification time, and whether it is finished. A capture that is still running
+appears with its `.mp4.partial` name and the state `in progress`; it cannot be
+pulled. Stop the recorder first.
+
+`pull` transfers one recording over the same encrypted control connection the
+recorder commands use, and brings the matching `.json` sidecar along when the
+headset has one. The default output directory is `~/Videos`, created if it is
+missing. Output is written to a hidden `.<name>.part` file and renamed to the
+final name only after the host has checked the size and the SHA-256 the
+headset computed while it read the file. A pull that fails therefore never
+leaves a file under the real name, and `pull` refuses to overwrite a recording
+that is already in the output directory.
+
+An interrupted transfer resumes. The partial download is kept, and the next
+`pull` of the same recording asks the headset to start from where it stopped.
+Resume is safe rather than merely fast: the headset hashes the whole file even
+when it only sends the tail, so a partial download left over from a different
+or damaged file can only fail the checksum, never produce a bad recording. On
+a checksum failure the partial file is discarded and the next pull starts over.
+
+### Pacing
+
+The control connection shares the radio with pose, video and audio traffic. A
+bulk transfer during an active session is airtime the video stream needed.
+
+- When no video is going out, a pull runs at full rate: 256 KiB chunks, back to
+  back.
+- When video is going out, a pull is refused with `headset is streaming; pull
+  after the session goes idle, or pass --while-streaming to trickle`.
+- With `--while-streaming`, the transfer is throttled to 16 KiB every 40 ms,
+  about 400 kB/s, and the headset yields between chunks.
+
+The decision is made in the WiVRn driver process, which is the side that knows:
+the encoders stamp a timestamp every time a frame starts going out, and video
+counts as active for one second after the last frame. A session that starts or
+ends in the middle of a transfer re-paces it in place, without restarting it.
+
+### Security
+
+The host never sends a filesystem path to the headset. It sends a bare
+recording name, which must match `hypxr-YYYYMMDD-HHMMSS-mmm[-N].mp4` or the
+same stem with `.json`. That whitelist is checked on the host before the
+request is sent and again on the headset before anything is opened; no
+directory separator, dot segment, absolute path or `.partial` name can satisfy
+it. The headset opens the name relative to its own recorder output directory
+with `O_NOFOLLOW` and refuses anything that is not a regular file, so a
+symbolic link planted in that directory cannot be used to read elsewhere.
+
+Recorder transfers inherit the recorder control channel's requirement for an
+encrypted connection, and the same caveat: WiVRn authenticates the headset key
+to the host, and the client does not pin a long-lived host key.
+
+### Failure handling
+
+- A disconnect mid-transfer fails the `wivrnctl` call, closes the file on the
+  host, and leaves the recorder in a state where the next `pull` resumes. The
+  headset's transfer worker stops on its own when the socket dies.
+- A transfer that goes silent for thirty seconds is dropped by the server,
+  which also tells the headset to stop sending. Progress, not total duration,
+  is what keeps a request alive, so a legitimately slow trickle never times
+  out.
+- Only one transfer runs at a time; a second `pull` is refused rather than
+  queued.
+- Interrupting `wivrnctl` does not stop the transfer. The server has no way to
+  hear about it, so the download runs to completion and the file lands in the
+  output directory; a later `pull` of the same recording then reports that it
+  already exists.
+
+### Protocol compatibility
+
+The list and pull messages are new protocol alternatives, so the protocol
+version hash changed. A client and a server from different sides of this change
+refuse each other at the handshake with an incompatible-version error. Deploy
+the APK and the host server as a pair.
 
 ## ADB fallback controls
 
@@ -210,13 +302,44 @@ unless the recorded geometry demonstrates that.
 ## Known MVP limits
 
 - AVC video only; audio is deliberately disabled.
-- Recording stays local until explicitly pulled with ADB.
+- A recording stays on the headset until it is explicitly pulled.
+- `pull` prints no progress while it runs. The size and the pacing are printed
+  before the transfer starts, so the duration is predictable, but a long
+  trickle is silent until it finishes.
+- The host verifies the digest in the main loop, which blocks it for the time
+  it takes to hash the file (well under a second per gigabyte). The driver
+  process, which carries video, is not involved.
 - The guarded requested encoder cadence is 30 fps at an aspect-preserving
   maximum width of 1920 pixels. The sidecar's measured cadence is authoritative.
 - A process or device crash intentionally leaves `.mp4.partial`; it may not be
   playable because MP4 finalization did not complete.
-- Authenticated transfer/resume, desktop notifications, and the clean
-  host-compositor backend remain future phases.
+- Desktop notifications and the clean host-compositor backend remain future
+  phases.
+
+## Attended validation: transfers
+
+Nothing below is established by a host build. Run it against the headset after
+deploying a matched APK and host server, and record the Horizon OS version.
+
+| # | Step | Pass evidence |
+|---|---|---|
+| 1 | With no headset connected, `wivrnctl recorder list` and `wivrnctl recorder pull --latest` | Both fail with `no headset is connected`, nothing written |
+| 2 | Connect the headset, stay out of an immersive app, `wivrnctl recorder list` | Lists the recordings already on the device with plausible sizes and timestamps |
+| 3 | `recorder start`, accept consent, `recorder list` | The new capture appears as `in progress` with a `.mp4.partial` name |
+| 4 | `wivrnctl recorder pull <that .partial name>` | Fails with `not a recording name`, nothing written |
+| 5 | `recorder stop` | Prints `idle` and an `output:` path ending in `.mp4`, never `.partial` |
+| 6 | `wivrnctl recorder pull --latest` while idle | Video and `.json` sidecar land in `~/Videos`, printed digest matches `sha256sum`, no `.part` file left, the file plays |
+| 7 | Start an OpenXR app so video streams, then `wivrnctl recorder pull --latest --out /tmp/pulltest` | Refused with the streaming message; `/tmp/pulltest` has no partial file |
+| 8 | Repeat step 7 with `--while-streaming` | Transfer completes at roughly 400 kB/s; wearer sees no judder; HypXRland monitors keep updating; digest matches |
+| 9 | Start a full-rate pull while idle, then launch an OpenXR app mid-transfer | Server log shows `re-paced`, the transfer continues without restarting, digest matches |
+| 10 | Disconnect the headset mid-transfer | `wivrnctl` fails with a disconnect error, a nonzero `.<name>.part` remains, and the recorder is not wedged: `recorder status` still answers |
+| 11 | Reconnect and pull the same recording again | Server log shows a nonzero start offset, the transfer resumes, digest matches, file plays |
+| 12 | Pull the same recording once more | Refused with `already exists`, the existing file is untouched |
+| 13 | `wivrnctl recorder pull ../../etc/passwd` and `wivrnctl recorder pull /etc/passwd` | Both fail with `not a recording name`, nothing written or read |
+
+For steps 8 and 9, watch the same HypXRland stereo invariants the consent-focus
+row above requires: a throttled transfer must not change per-eye sub-image
+submission or stall monitor damage.
 
 ## Integration and machine handoff (2026-08-14)
 
@@ -291,3 +414,26 @@ capture prompt, poll `recorder status` until it reports `recording`, run
 as demonstrated. This validation must also execute the truth-matrix checks
 above; a successful build, install, or disconnected-status error is not capture
 evidence.
+
+## Transfer feature status (2026-08-15)
+
+`wivrnctl recorder list` and `wivrnctl recorder pull` are newer than the
+deployment recorded above and are **not deployed**. The artifacts in that table
+predate them and speak the older protocol.
+
+Because the protocol version hash changed, a headset running the deployed APK
+and a host running a build with transfers will refuse each other at the
+handshake. Install the new APK and the new host server together, keeping the
+rollback pair intact.
+
+Two things about this machine's Android toolchain, learned the hard way:
+
+- `toktx` is not on the default `PATH`. It lives in
+  `/home/ajg/code/wivrn/.toolchain/ktx/bin`, and the client CMake requires it.
+  Prepend that directory or the native build fails at configure time.
+- The system JDK is 26, which Gradle 8.13 does not support well enough to even
+  create the unit-test tasks (`Could not create task of type 'AndroidUnitTest'
+  ... Type T not present`). `assembleReleaseDebuggable` configures and builds
+  fine; only `test*UnitTest` is blocked. Run the JVM recorder tests under a JDK
+  Gradle 8.13 supports, for example
+  `./gradlew -Dorg.gradle.java.home=<jdk21> testReleaseDebuggableUnitTest`.
