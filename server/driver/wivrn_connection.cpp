@@ -40,6 +40,9 @@ static void handle_event_from_main_loop(to_monado::disconnect) {}
 static void handle_event_from_main_loop(to_monado::set_bitrate) {}
 static void handle_event_from_main_loop(wivrn::to_headset::stream_tab_change) {}
 static void handle_event_from_main_loop(wivrn::to_headset::recorder_control) {}
+static void handle_event_from_main_loop(wivrn::to_headset::recorder_list) {}
+static void handle_event_from_main_loop(to_monado::recorder_pull) {}
+static void handle_event_from_main_loop(to_monado::recorder_pull_cancel) {}
 
 static std::string clean_key(std::string key)
 {

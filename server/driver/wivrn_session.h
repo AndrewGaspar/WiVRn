@@ -38,6 +38,8 @@
 #include "wivrn_uinput.h"
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_system.h"
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -204,6 +206,10 @@ public:
 	void operator()(const from_headset::set_active_application &);
 	void operator()(const from_headset::stop_application &);
 	void operator()(from_headset::recorder_status &&);
+	void operator()(from_headset::recorder_listing &&);
+	void operator()(from_headset::recorder_transfer_begin &&);
+	void operator()(from_headset::recorder_transfer_chunk &&);
+	void operator()(from_headset::recorder_transfer_end &&);
 	void operator()(audio_data &&);
 
 	void operator()(to_monado::stop &&);
@@ -211,6 +217,17 @@ public:
 	void operator()(to_monado::set_bitrate &&);
 	void operator()(to_headset::stream_tab_change &&);
 	void operator()(to_headset::recorder_control &&);
+	void operator()(to_headset::recorder_list &&);
+	void operator()(to_monado::recorder_pull &&);
+	void operator()(to_monado::recorder_pull_cancel &&);
+
+	// Called by the encoders every time a frame starts going out. Recording
+	// transfers share the radio with video, so they need to know.
+	void note_video_sent();
+
+	// Whether video went out recently enough that a bulk transfer would
+	// contend with it for airtime.
+	bool is_streaming() const;
 
 	bool has_stream()
 	{
@@ -248,6 +265,30 @@ private:
 	// Last battery state forwarded to the main process for the D-Bus "Battery" property,
 	// used to rate-limit notifications (present=false so the first real packet is sent).
 	from_headset::battery last_reported_battery{};
+
+	// Set every time a video frame starts going out, read to decide whether a
+	// recording transfer has to be throttled.
+	std::atomic<int64_t> last_video_sent_ns = 0;
+
+	// The one recording transfer in flight, owned by the network thread. Bulk
+	// data never crosses the IPC socket to the main loop: the driver writes it
+	// to the destination file, and the main loop verifies and renames it.
+	struct recorder_transfer
+	{
+		uint64_t request_id;
+		std::string name;
+		std::string destination;
+		int fd = -1;
+		uint64_t position = 0; // next expected chunk offset
+		uint64_t total = 0;    // size announced by the headset
+		bool streaming_pace = false;
+		std::chrono::steady_clock::time_point last_report;
+	};
+	std::optional<recorder_transfer> transfer;
+
+	void close_recorder_transfer();
+	void abort_recorder_transfer(const std::string & detail);
+	void send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming);
 
 	// Wear state forwarded to the main process, which gates its idle inhibitor on it.
 	// wear_present is only meaningful once the headset has actually reported presence,
