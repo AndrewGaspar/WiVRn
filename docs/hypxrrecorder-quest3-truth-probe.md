@@ -31,6 +31,19 @@ compositing. Development overrides are available for characterization:
 Do not install it unattended. Installing replaces the running WiVRn client and
 the system consent flow must be accepted in the headset.
 
+Install the probe build with ADB while the headset is doffed or WiVRn is not in
+an active immersive session:
+
+```sh
+adb install -r \
+    build/outputs/apk/releaseDebuggable/wivrn-wt-hypxrrecorder-releaseDebuggable.apk
+```
+
+`adb install` is required for this development APK installation. It is not
+required for subsequent `wivrnctl recorder` control. Keep a copy of the
+previously installed APK before replacement so client rollback does not depend
+on rebuilding an unknown revision.
+
 ## WiVRn control channel
 
 While the headset is connected to WiVRn, recording can be controlled from the
@@ -55,6 +68,16 @@ WiVRn encryption, a rejected request, an Android control or asynchronous
 capture failure, or a response timeout. Asynchronous failure state is persisted
 by the recorder process and returned by `status`. `stop` is idempotent: stopping
 an already-idle recorder succeeds.
+
+The state printed by a successful command is one of `idle`,
+`requesting_consent`, `starting`, `recording`, or `stopping`. A successful
+`status` may also print detail text and an `output:` path. A rejected consent or
+persisted asynchronous failure is a command failure, even though the recorder
+has recovered to `idle`; the CLI exits nonzero and the D-Bus error retains the
+detail and any partial/final output path. A server/driver exit, headset
+disconnect, send failure, unsupported client, disabled encryption, or the
+five-second response timeout also completes the pending D-Bus request with an
+error rather than leaving `wivrnctl` waiting indefinitely.
 
 Control-channel encryption is mandatory for recorder commands. WiVRn currently
 authenticates the headset public key to the host, but the client does not pin a
@@ -194,3 +217,77 @@ unless the recorded geometry demonstrates that.
   playable because MP4 finalization did not complete.
 - Authenticated transfer/resume, desktop notifications, and the clean
   host-compositor backend remain future phases.
+
+## Integration and machine handoff (2026-08-14)
+
+This section records the exact development state used for the current
+HypXRland handoff. It is provenance for one machine, not a general installation
+recipe.
+
+The recorder implementation source of truth is branch
+`hypxrrecorder-quest3` at commit
+`1f4b5eda00cbb77f36234c99603645bdf0d65546`. That tree contains both the
+Quest recorder implementation and the host protocol/control implementation.
+The active HypXRland host must not be rebuilt directly from this tree: its
+cross-GPU and Monado work lives on `/home/ajg/code/wivrn-xg`, branch
+`xg-round-6`. The host-only recorder carrier is integrated there at
+`4a6ba9f986c6b0e2f02826189694da1b26bfe2b6` without changing `patches/` or
+`monado-rev`.
+
+The deployed artifacts and SHA-256 digests are:
+
+| Artifact | Path | SHA-256 |
+|---|---|---|
+| Recorder-enabled Quest APK | `/home/ajg/code/wivrn-wt-hypxrrecorder/build/outputs/apk/releaseDebuggable/wivrn-wt-hypxrrecorder-releaseDebuggable.apk` | `b34e4c0e6d417d3c32b3eaa7da8893d94ff6fa00df7089de7607061e174b4790` |
+| Active host server | `/home/ajg/code/wivrn-xg/build-server/server/wivrn-server` | `f53ec9a15c136bb043f9ab3936cd515fc15585ad17a8b29a8b6de812237a2a14` |
+| User-local CLI | `/home/ajg/.local/bin/wivrnctl` | `e6bbe0a19b62fd217239fcd8cc180a34446116d44fe807a1607f8cbd4c7f2fdb` |
+
+The APK was built with:
+
+```sh
+env ANDROID_HOME=/home/ajg/Android/sdk \
+    ./gradlew assembleReleaseDebuggable -Phypxr_recorder_probe=ON
+```
+
+It is signed by the local WiVRn test certificate whose SHA-256 certificate
+digest is
+`38da2001547643f923e2da6821811c133888b3b29ff03c4c777fb3da784dc108`.
+The installed Quest APK was pulled and byte-verified against the digest in the
+table. The host server and user-local CLI were rebuilt from the paired
+`xg-round-6` carrier. The CLI path is written explicitly in validation commands
+because it intentionally shadows `/usr/bin/wivrnctl` only when the user's
+`PATH` includes `~/.local/bin`.
+
+Rollback copies are preserved in:
+
+```text
+/home/ajg/.local/state/hypxrland/recorder-control-20260814-GPmD4a/
+```
+
+| Rollback artifact | SHA-256 |
+|---|---|
+| `wivrn-quest.before.apk` | `e8c9f14afb62d80759148c1eddbfcbcb34e1579156c22ecd983b159863fa5405` |
+| `wivrn-server.before` | `af221f194fce7e6d9eed8d824807041efeb3d97cfbc934d3852f8de3afb9b22d` |
+| `wivrnctl.before` | `3d8029e096c9884d1d38b82978eb060217f4ab7351f849e6adb2e21633e4da66` |
+
+Rollback must restore the host server and CLI as a matched pair, reinstall
+`wivrn-quest.before.apk`, and then restart only the user WiVRn service. Verify
+all three hashes before restoring them. Do not replace a running server binary
+or reinstall the APK during an active immersive session.
+
+Host builds and packet round-trip tests passed, the recorder-enabled APK built,
+and all 20 recorder JVM tests passed. The installed control path was verified
+only through its expected disconnected failure:
+
+```sh
+/home/ajg/.local/bin/wivrnctl recorder status
+# call to RecorderCommand failed: no headset is connected
+```
+
+Attended end-to-end validation is still pending. The next agent must connect
+the headset, run `recorder start`, have the wearer accept the visible Horizon
+capture prompt, poll `recorder status` until it reports `recording`, run
+`recorder stop`, and verify the output on-device before describing the feature
+as demonstrated. This validation must also execute the truth-matrix checks
+above; a successful build, install, or disconnected-status error is not capture
+evidence.
