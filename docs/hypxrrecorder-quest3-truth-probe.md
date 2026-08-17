@@ -1,12 +1,17 @@
 # HypXR Recorder: Quest 3 MediaProjection truth probe
 
 This feature-gated probe answers whether Meta Horizon's MediaProjection output
-is suitable for a wearer-view `hypxrrecorder` backend. It records video only.
-It does not request raw passthrough-camera access, record microphone audio, or
-reuse a previous capture-consent result.
+is suitable for a wearer-view `hypxrrecorder` backend. It records video only,
+and it never reuses a previous capture-consent result.
 
 Every start command displays the Horizon system consent UI. Android does not
 allow a previous MediaProjection consent token to be reused for a new capture.
+
+The same APK also carries a second, independent tier — the **device-side take**,
+which records the headset's own passthrough cameras and its raw microphone
+instead of the composited screen. It is described under *Device-side take*
+below; everything up to that point is about the MediaProjection recorder, and
+the two share only an output directory and the machinery that transfers it.
 
 ## Build
 
