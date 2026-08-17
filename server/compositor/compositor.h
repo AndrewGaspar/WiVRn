@@ -44,6 +44,8 @@ namespace wivrn
 
 class wivrn_session;
 class video_encoder;
+class hypxr_take;
+class hypxr_take_capture;
 
 class compositor : public comp_base
 {
@@ -121,6 +123,29 @@ private:
 		bool operator==(const stamp_geometry &) const;
 	};
 	std::optional<stamp_geometry> last_stamp_geometry;
+
+	// A .hypxrtake, when one is being recorded. Both pointers belong to the
+	// frame thread and are only ever touched from it; the whole cost of a
+	// take on a frame that is not being recorded is hypxr_take::active(),
+	// one relaxed atomic load, and the branch below it.
+	std::shared_ptr<hypxr_take> take;
+	std::unique_ptr<hypxr_take_capture> take_capture;
+	uint64_t take_frame_index = 0;
+	bool take_capture_refused = false;
+
+	// Attaches to or detaches from the running take and, when it is
+	// recording, writes one capture dispatch into cmd. Returns whether this
+	// frame's pixels were captured.
+	bool take_record(int64_t t_host_ns,
+	                 std::array<vk::ImageView, 2> src,
+	                 const std::array<xrt_rect, 2> & src_rect,
+	                 bool flip_y);
+	// After the frame has been submitted: hands the readback to the GPU and
+	// the stamped pose to telemetry.jsonl.
+	void take_publish(bool captured,
+	                  int64_t t_host_ns,
+	                  const to_headset::video_stream_data_shard::view_info_t & view_info,
+	                  const vk::SemaphoreSubmitInfo & sem_info);
 
 	std::array<std::unique_ptr<video_encoder>, 3> encoders;
 

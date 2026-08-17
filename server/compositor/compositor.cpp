@@ -32,8 +32,10 @@
 #include "util/u_time.h"
 #include "vk/vk_helpers.h"
 
+#include "driver/hypxr_take.h"
 #include "driver/wivrn_session.h"
 #include "encoder/video_encoder.h"
+#include "hypxr_take_capture.h"
 #include "inplace_vector.hpp"
 #include "utils/cross_gpu.h"
 #include "utils/method.h"
@@ -492,6 +494,15 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	});
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 2);
 
+	// A take reads the composited eye buffers here: after the squasher's
+	// barrier has made them readable, and from the same views, in the same
+	// layout, that the foveation pass was just given -- so the recording is
+	// pre-foveation, and adds no access to anyone else's images. It is placed
+	// after the last timestamp so it cannot show up inside the numbers the
+	// compositor reports for its own work.
+	const int64_t take_t_host_ns = os_monotonic_get_ns();
+	const bool take_captured = take_record(take_t_host_ns, src, src_rect, flip_y);
+
 	cmd.end();
 
 	const vk::SemaphoreSubmitInfo sem_info{
@@ -512,6 +523,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		        .pSignalSemaphoreInfos = &sem_info,
 		});
 	}
+
+	take_publish(take_captured, take_t_host_ns, view_info, sem_info);
 
 	pacer.mark_timing_point(COMP_TARGET_TIMING_POINT_SUBMIT_END, frame.rendering.id, os_monotonic_get_ns());
 	auto info = pacer.present_to_info(frame.rendering.desired_present_time_ns);
@@ -740,6 +753,112 @@ void compositor::log_stamped_fov(bool squashed,
 	        images[0].image.info().extent.width, images[0].image.info().extent.height);
 }
 
+bool compositor::take_record(int64_t t_host_ns,
+                             std::array<vk::ImageView, 2> src,
+                             const std::array<xrt_rect, 2> & src_rect,
+                             bool flip_y)
+{
+	if (not hypxr_take::active()) [[likely]]
+	{
+		if (take_capture) [[unlikely]]
+		{
+			// The encoders close themselves, on their own threads.
+			// Waiting for that before dropping the ring is what keeps
+			// the frame thread from ever joining a thread that is
+			// still blocked writing into ffmpeg: the compositor must
+			// not wait on a muxer, not even once, not even while
+			// stopping.
+			if (not take_capture->closed())
+				return false;
+			take_capture.reset();
+		}
+		if (take) [[unlikely]]
+		{
+			take.reset();
+			take_frame_index = 0;
+			take_capture_refused = false;
+		}
+		return false;
+	}
+
+	if (not take)
+	{
+		// Once per take, never per frame.
+		take = hypxr_take::current();
+		if (not take)
+			return false;
+	}
+
+	if (not take_capture and not take_capture_refused)
+	{
+		const auto render = render_extent(session.get_info());
+		try
+		{
+			take_capture = std::make_unique<hypxr_take_capture>(
+			        vk,
+			        take,
+			        vk::Extent2D{.width = render.width, .height = render.height});
+		}
+		catch (const std::exception & e)
+		{
+			// A take without an overlay is still a take: the pose
+			// track and the audio are worth having on their own.
+			take_capture_refused = true;
+			take->note(std::string("overlay capture could not start: ") + e.what());
+			U_LOG_W("[take] overlay capture could not start: %s", e.what());
+		}
+	}
+
+	if (not take_capture or take_capture->closed())
+		return false;
+
+	return take_capture->record(vk.device, cmd, t_host_ns, src, src_rect, flip_y);
+}
+
+void compositor::take_publish(bool captured,
+                              int64_t t_host_ns,
+                              const to_headset::video_stream_data_shard::view_info_t & view_info,
+                              const vk::SemaphoreSubmitInfo & sem_info)
+{
+	if (not take) [[likely]]
+		return;
+
+	if (captured and take_capture)
+		take_capture->submit_readback(*sem, sem_info.value);
+
+	take_telemetry_record record;
+	record.t_host_ns = t_host_ns;
+	record.frame = take_frame_index++;
+	for (size_t eye = 0; eye < 2; ++eye)
+	{
+		const auto & pose = view_info.pose[eye];
+		const auto & fov = view_info.fov[eye];
+		record.eyes[eye] = take_eye{
+		        .pose = {
+		                .pos = {pose.position.x, pose.position.y, pose.position.z},
+		                .quat = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
+		        },
+		        .fov = {
+		                .l = fov.angleLeft,
+		                .r = fov.angleRight,
+		                .u = fov.angleUp,
+		                .d = fov.angleDown,
+		        },
+		};
+	}
+	if (const auto correction = session.stage_correction_snapshot())
+	{
+		record.stage_correction = take_pose{
+		        .pos = {correction->position.x, correction->position.y, correction->position.z},
+		        .quat = {correction->orientation.x, correction->orientation.y, correction->orientation.z, correction->orientation.w},
+		};
+	}
+	record.alpha_blend = view_info.alpha;
+	record.dropped = not captured;
+
+	take->push_telemetry(std::move(record));
+}
+
 void compositor::send_video_stream_description()
 
 {
@@ -858,6 +977,13 @@ compositor::compositor(wivrn_session & session) :
 
 compositor::~compositor()
 {
+	// Before anything else: the take's GPU ring points at this device, and
+	// its own threads have to have closed the eye files before the bundle
+	// can be finished. Dropping it here is what tells a running take that
+	// the streaming session is gone.
+	take_capture.reset();
+	take.reset();
+
 	u_var_remove_root(this);
 	encoder_thread.request_stop();
 	encode_request = -2;

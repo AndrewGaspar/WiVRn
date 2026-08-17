@@ -92,6 +92,7 @@ if (WIVRN_BUILD_SERVER)
 			audio/audio_setup.cpp
 
 			compositor/compositor.cpp
+			compositor/hypxr_take_capture.cpp
 			compositor/layer_squasher.cpp
 			compositor/foveation.cpp
 			compositor/pacer.cpp
@@ -106,6 +107,7 @@ if (WIVRN_BUILD_SERVER)
 			driver/configuration.cpp
 			driver/fov_watch.cpp
 			driver/hand_joints_list.cpp
+			driver/hypxr_take.cpp
 			driver/hypxr_transfer_pacer.cpp
 			driver/pose_list.cpp
 			driver/tracking_control.cpp
@@ -123,7 +125,10 @@ if (WIVRN_BUILD_SERVER)
 			driver/xrt_cast.cpp
 
 			utils/cross_gpu.cpp
+			utils/hypxr_ffmpeg_pipe.cpp
 			utils/wivrn_vk_bundle.cpp
+
+			${CMAKE_CURRENT_SOURCE_DIR}/../common/hypxr_take_bundle.cpp
 		)
 	target_compile_features(wivrn-server PRIVATE cxx_std_20)
 	target_compile_definitions(wivrn-server PRIVATE VULKAN_HPP_NO_CONSTRUCTORS)
@@ -255,6 +260,7 @@ if (WIVRN_BUILD_SERVER)
 		SHADERS
 			"${_monado_src}/src/xrt/compositor/shaders/layer.comp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/foveation.comp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/hypxr_take_capture.comp"
 		)
 
 	target_compile_definitions(wivrn-server PRIVATE JSON_DIAGNOSTICS=1)
@@ -329,4 +335,15 @@ if (WIVRN_BUILD_TEST)
 	)
 	target_compile_features(fov-watch PRIVATE cxx_std_20)
 	target_include_directories(fov-watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/driver)
+
+	# The .hypxrtake bundle format -- names, the JSON the offline compositor
+	# parses, the drop accounting and the manifest completeness rule -- is
+	# plain C++ with no clock and no filesystem, so it is checked here rather
+	# than by running a headset.
+	add_executable(take-bundle
+		${CMAKE_CURRENT_SOURCE_DIR}/../common/hypxr_take_bundle.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/../common/test_take_bundle.cpp
+	)
+	target_compile_features(take-bundle PRIVATE cxx_std_20)
+	target_include_directories(take-bundle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
 endif()

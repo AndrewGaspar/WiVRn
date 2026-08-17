@@ -1,0 +1,89 @@
+/*
+ * WiVRn VR streaming
+ * Copyright (C) 2026  Andrew Gaspar <andrew.gaspar@outlook.com>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The .hypxrtake overlay tap: the composited eye buffers, before foveation,
+// packed as RGBA8 into a buffer the host can read.
+//
+// It reads exactly what the foveation pass reads -- the same views, in the same
+// layout, through a sampler of the same shape -- so recording adds no new access
+// to anyone else's images. The sRGB encode is copied from foveation.comp for the
+// same reason: the views are sRGB, so the sampler hands back linear values, and
+// the bytes ffmpeg is told are "rgba" have to be sRGB-encoded.
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source[2];
+layout(set = 0, binding = 1, std430) buffer restrict writeonly Destination
+{
+	uint pixels[];
+} dst;
+
+// Scalars only: every member is 4-byte aligned under std430, so this matches a
+// plain C++ struct of int32_t without any padding to reason about.
+layout(push_constant, std430) uniform Params
+{
+	int width;  // destination, per eye
+	int height;
+	int rect0_x, rect0_y, rect0_w, rect0_h; // source region, in texels
+	int rect1_x, rect1_y, rect1_w, rect1_h;
+	int flip_y;
+} p;
+
+float from_linear_to_srgb_channel(float value)
+{
+	if (value < 0.0031308)
+		return 12.92 * value;
+	return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
+
+void main()
+{
+	int x = int(gl_GlobalInvocationID.x);
+	int y = int(gl_GlobalInvocationID.y);
+	if (x >= p.width || y >= p.height)
+		return;
+
+	// Dynamically uniform: local_size_z is 1, so every invocation in this
+	// work group shares gl_WorkGroupID.z.
+	int eye = int(gl_GlobalInvocationID.z);
+
+	vec4 rect = eye == 0
+		? vec4(p.rect0_x, p.rect0_y, p.rect0_w, p.rect0_h)
+		: vec4(p.rect1_x, p.rect1_y, p.rect1_w, p.rect1_h);
+
+	vec2 uv = (vec2(x, y) + 0.5) / vec2(p.width, p.height);
+	if (p.flip_y != 0)
+		uv.y = 1.0 - uv.y;
+
+	vec2 texel = rect.xy + uv * rect.zw;
+	vec4 colour = texture(source[eye], texel / vec2(textureSize(source[eye], 0)));
+
+	// Alpha is the overlay matte, not a colour: it carries no transfer
+	// function and must not be given one.
+	vec3 srgb = vec3(
+		from_linear_to_srgb_channel(colour.r),
+		from_linear_to_srgb_channel(colour.g),
+		from_linear_to_srgb_channel(colour.b));
+
+	uvec4 bytes = uvec4(round(clamp(vec4(srgb, colour.a), 0.0, 1.0) * 255.0));
+
+	dst.pixels[eye * p.width * p.height + y * p.width + x] =
+		bytes.r | (bytes.g << 8) | (bytes.b << 16) | (bytes.a << 24);
+}
