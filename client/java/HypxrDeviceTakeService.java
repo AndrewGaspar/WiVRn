@@ -339,19 +339,77 @@ public final class HypxrDeviceTakeService extends Service
 			partial = files.cameraVideoPartial(eye);
 			completed = files.cameraVideo(eye);
 
-			codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-			MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-			format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-			format.setInteger(MediaFormat.KEY_BIT_RATE, getResources().getInteger(R.integer.hypxr_take_camera_bit_rate));
-			format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
-			format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-			codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-			inputSurface = codec.createInputSurface();
-			muxer = new MediaMuxer(partial.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-			codec.start();
+			// Built into locals first. A codec that is created and then
+			// abandoned holds a hardware encoder session, and there are only so
+			// many: the second camera of this take, or the next take
+			// altogether, would be the one that pays for it. Every step from
+			// configure() to start() can throw on a size or a format this
+			// encoder will not take.
+			MediaCodec newCodec = null;
+			Surface newSurface = null;
+			MediaMuxer newMuxer = null;
+			try
+			{
+				newCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+				MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+				format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+				format.setInteger(MediaFormat.KEY_BIT_RATE, getResources().getInteger(R.integer.hypxr_take_camera_bit_rate));
+				format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
+				format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+				newCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+				newSurface = newCodec.createInputSurface();
+				newMuxer = new MediaMuxer(partial.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+				newCodec.start();
+			}
+			catch (Exception e)
+			{
+				release(newCodec, newSurface, newMuxer);
+				throw e;
+			}
+
+			codec = newCodec;
+			inputSurface = newSurface;
+			muxer = newMuxer;
 
 			drainThread = new Thread(this::drain, "hypxr-take-drain-" + eye);
 			drainThread.start();
+		}
+
+		private static void release(MediaCodec codec, Surface surface, MediaMuxer muxer)
+		{
+			if (codec != null)
+			{
+				try
+				{
+					codec.release();
+				}
+				catch (RuntimeException e)
+				{
+					Log.w(TAG, "codec release failed during setup", e);
+				}
+			}
+			if (surface != null)
+			{
+				try
+				{
+					surface.release();
+				}
+				catch (RuntimeException e)
+				{
+					Log.w(TAG, "surface release failed during setup", e);
+				}
+			}
+			if (muxer != null)
+			{
+				try
+				{
+					muxer.release();
+				}
+				catch (RuntimeException e)
+				{
+					Log.w(TAG, "muxer release failed during setup", e);
+				}
+			}
 		}
 
 		private void readCalibration(CameraCharacteristics characteristics)
