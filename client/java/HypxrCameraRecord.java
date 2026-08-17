@@ -37,6 +37,8 @@ final class HypxrCameraRecord
 	                     int videoBitRateBps,
 	                     String osVersion,
 	                     String horizonOsVersion,
+	                     Long ptsOffsetNs,
+	                     String frameCounts,
 	                     List<String> notes)
 	{
 		StringBuilder out = new StringBuilder(2048);
@@ -67,16 +69,19 @@ final class HypxrCameraRecord
 		out.append(",\"frame_rate\":").append(frameRate);
 		out.append(",\"video_mime\":").append(HypxrJson.string(videoMime));
 		out.append(",\"video_bit_rate_bps\":").append(videoBitRateBps);
-		// How to join a line to a frame of the video, spelled out because the
-		// answer is not the obvious one. Android rebases the presentation
-		// timestamps of buffers that go straight from a REALTIME camera into a
-		// video encoder, so the video's PTS equals the sensor timestamp only
-		// when the camera reports its timestamps on CLOCK_MONOTONIC. The
-		// authoritative record is this file, in capture order; PTS is the
-		// cross-check.
+		// How to join a line to a frame of the video, stated rather than left to
+		// be inferred, because getting it wrong shifts a whole take by a frame
+		// and nothing downstream would notice.
+		out.append(",\"frame_alignment\":\"ordinal\"");
+		out.append(",\"frame_alignment_rule\":").append(HypxrJson.string(
+			"the n-th record for a cam without \"dropped\":true is the n-th frame of that cam's video; t_device_ns is authoritative and pts_us is evidence, never the join key"));
+		// Android rebases the presentation timestamps of buffers that go
+		// straight from a REALTIME camera into a video encoder, so PTS and the
+		// sensor timestamp need not share a clock. The take measures the offset
+		// from its first paired frame rather than assuming there is none.
 		out.append(",\"video_pts_equals_t_device_ns\":").append(!timestampIsBoottime);
-		out.append(",\"video_pts_note\":").append(HypxrJson.string(
-			"frames are one line per capture, in order; Android compensates the encoder's timebase for a REALTIME camera, so PTS matches t_device_ns only for a CLOCK_MONOTONIC one"));
+		out.append(",\"video_pts_offset_ns\":").append(ptsOffsetNs == null ? "null" : ptsOffsetNs.toString());
+		out.append(",\"frame_counts\":").append(frameCounts == null ? "null" : frameCounts);
 		out.append(",\"os_version\":").append(HypxrJson.string(osVersion));
 		out.append(",\"horizon_os_version\":").append(HypxrJson.string(horizonOsVersion));
 		out.append(",\"notes\":").append(HypxrJson.strings(notes == null ? new ArrayList<>() : notes));
@@ -84,13 +89,33 @@ final class HypxrCameraRecord
 		return out.toString();
 	}
 
-	static String frame(String eye, long deviceNs, long exposureNs, long frameIndex, Long xrNs)
+	/**
+	 * One line per captured frame, in capture order.
+	 *
+	 * A record with {@code "dropped": true} was captured and never reached the
+	 * video; it carries no {@code "frame"}, and the compositor skips it. What is
+	 * left is the ordinal rule: the n-th record for a camera without
+	 * {@code "dropped"} is the n-th frame of that camera's video.
+	 */
+	static String frame(String eye, HypxrFramePairing.Record record, Long xrNs)
 	{
-		StringBuilder out = new StringBuilder(96);
+		StringBuilder out = new StringBuilder(128);
 		out.append("{\"cam\":").append(HypxrJson.string(eye));
-		out.append(",\"t_device_ns\":").append(deviceNs);
-		out.append(",\"exposure_ns\":").append(exposureNs);
-		out.append(",\"frame\":").append(frameIndex);
+		out.append(",\"t_device_ns\":").append(record.deviceNs);
+		out.append(",\"exposure_ns\":").append(record.exposureNs);
+		if (record.dropped)
+			out.append(",\"dropped\":true");
+		else
+			out.append(",\"frame\":").append(record.frameIndex);
+		if (record.captureIndex >= 0)
+			out.append(",\"capture\":").append(record.captureIndex);
+		// Evidence, never the join key: Android rebases the timebase of buffers
+		// going from a REALTIME camera straight into an encoder, so this and
+		// t_device_ns need not be on the same clock at all.
+		if (record.ptsUs >= 0)
+			out.append(",\"pts_us\":").append(record.ptsUs);
+		if (record.unmatched)
+			out.append(",\"unmatched\":true");
 		if (xrNs != null)
 			out.append(",\"t_xr_ns\":").append(xrNs.longValue());
 		out.append("}\n");

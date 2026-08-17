@@ -304,11 +304,13 @@ public final class HypxrDeviceTakeService extends Service
 		private final Thread drainThread;
 		private final AtomicBoolean drained = new AtomicBoolean();
 
+		/** Which sensor frame each encoded frame is. */
+		final HypxrFramePairing pairing;
+
 		private CameraDevice device;
 		private CameraCaptureSession session;
 		private boolean muxerStarted;
 		private int trackIndex = -1;
-		private long frames;
 		private long encodedSamples;
 
 		CameraStream(String eye, HypxrPassthroughCameras.Candidate candidate, CameraManager manager) throws Exception
@@ -331,6 +333,7 @@ public final class HypxrDeviceTakeService extends Service
 			this.width = size[0];
 			this.height = size[1];
 			this.frameRate = getResources().getInteger(R.integer.hypxr_take_camera_frame_rate);
+			this.pairing = new HypxrFramePairing(frameRate);
 
 			files.prepareCameraDirectory();
 			partial = files.cameraVideoPartial(eye);
@@ -553,7 +556,10 @@ public final class HypxrDeviceTakeService extends Service
 				if (timestamp == null)
 					return;
 				Long exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-				appendFrame(eye, timestamp, exposure == null ? -1 : exposure, frames++);
+				// The record is written when the frame comes out of the
+				// encoder, not when it went in: a capture whose buffer the
+				// encoder never consumed has no video frame to be the n-th of.
+				appendFrames(eye, pairing.capture(timestamp, exposure == null ? -1 : exposure));
 			}
 		};
 
@@ -581,6 +587,10 @@ public final class HypxrDeviceTakeService extends Service
 							output.limit(info.offset + info.size);
 							muxer.writeSampleData(trackIndex, output, info);
 							++encodedSamples;
+							// One record per frame that is really in the file,
+							// written here so that the n-th undropped record is
+							// the n-th frame of it by construction.
+							appendFrames(eye, pairing.encoded(info.presentationTimeUs));
 						}
 						codec.releaseOutputBuffer(index, false);
 						if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
@@ -661,7 +671,18 @@ public final class HypxrDeviceTakeService extends Service
 			else
 				calibration.notes.add("encoder produced no samples; the video was left as a .partial");
 
-			calibration.notes.add(frames + " frames captured, " + encodedSamples + " encoded");
+		}
+
+		/**
+		 * Whatever is still queued was captured and never encoded. Called after
+		 * the camera thread is gone, so that nothing can add a frame behind
+		 * these and break the order the records are read in.
+		 */
+		void flush()
+		{
+			appendFrames(eye, pairing.finish());
+			calibration.notes.add(pairing.captures() + " frames captured, " + pairing.frames() + " encoded, " +
+				pairing.dropped() + " dropped before the encoder, " + pairing.unmatched() + " without a capture result");
 		}
 
 		private void closeQuietly()
@@ -747,8 +768,52 @@ public final class HypxrDeviceTakeService extends Service
 			getResources().getInteger(R.integer.hypxr_take_camera_bit_rate),
 			Build.VERSION.RELEASE + " (" + Build.DISPLAY + ", sdk " + Build.VERSION.SDK_INT + ")",
 			horizonOsVersion(),
+			ptsOffsetNs(),
+			frameCounts(),
 			notes));
 		record.flush();
+	}
+
+	/**
+	 * The measured difference between a frame's container timestamp and its
+	 * sensor timestamp, or null before any frame has been paired.
+	 *
+	 * It is a measurement rather than a constant on purpose: Android rebases
+	 * the timebase of buffers that go from a REALTIME camera straight into an
+	 * encoder, and nobody has published whether a Quest's passthrough camera is
+	 * one. A take that recorded the number can be read correctly either way.
+	 */
+	private Long ptsOffsetNs()
+	{
+		for (CameraStream stream: streams)
+		{
+			Long offset = stream.pairing.offsetNs();
+			if (offset != null)
+				return offset;
+		}
+		return null;
+	}
+
+	/** Per camera: captured, encoded, dropped before the encoder, unmatched. */
+	private String frameCounts()
+	{
+		if (streams.isEmpty())
+			return null;
+		StringBuilder out = new StringBuilder();
+		out.append('{');
+		for (int i = 0; i < streams.size(); i++)
+		{
+			CameraStream stream = streams.get(i);
+			if (i > 0)
+				out.append(',');
+			out.append(HypxrJson.string(stream.eye)).append(":{")
+				.append("\"captured\":").append(stream.pairing.captures())
+				.append(",\"encoded\":").append(stream.pairing.frames())
+				.append(",\"dropped\":").append(stream.pairing.dropped())
+				.append(",\"unmatched\":").append(stream.pairing.unmatched())
+				.append('}');
+		}
+		return out.append('}').toString();
 	}
 
 	private HypxrCameraCalibration calibrationFor(String eye)
@@ -783,19 +848,22 @@ public final class HypxrDeviceTakeService extends Service
 	}
 
 	/**
-	 * One line per captured frame, appended from the camera thread that both
-	 * cameras' callbacks share, so the file is written by exactly one writer
-	 * and the lines are in capture order.
+	 * Append records for one camera.
+	 *
+	 * Synchronized because three threads reach it -- the camera callback thread
+	 * both cameras share, and each camera's drain thread -- and one interleaved
+	 * write would corrupt a line and with it the whole ordinal rule.
 	 */
-	private void appendFrame(String eye, long deviceNs, long exposureNs, long frameIndex)
+	private synchronized void appendFrames(String eye, List<HypxrFramePairing.Record> records)
 	{
 		BufferedWriter writer = record;
-		if (writer == null)
+		if (writer == null || records.isEmpty())
 			return;
 		try
 		{
-			writer.write(HypxrCameraRecord.frame(eye, deviceNs, exposureNs, frameIndex,
-				anchor.toXrTimeNs(deviceNs, timestampIsBoottime)));
+			for (HypxrFramePairing.Record entry: records)
+				writer.write(HypxrCameraRecord.frame(eye, entry,
+					anchor.toXrTimeNs(entry.deviceNs, timestampIsBoottime)));
 			// Flushed per frame on purpose. A take that is killed -- by a
 			// thermal shutdown, by the wearer quitting -- keeps every frame it
 			// wrote, and the cost is one small write per camera frame against a
@@ -864,6 +932,9 @@ public final class HypxrDeviceTakeService extends Service
 			cameraThread = null;
 			cameraHandler = null;
 		}
+
+		for (CameraStream stream: streams)
+			stream.flush();
 
 		// The header is rewritten now that the notes are complete: a note that
 		// only exists after the take -- a camera that dropped out, an encoder
@@ -941,6 +1012,8 @@ public final class HypxrDeviceTakeService extends Service
 				getResources().getInteger(R.integer.hypxr_take_camera_bit_rate),
 				Build.VERSION.RELEASE + " (" + Build.DISPLAY + ", sdk " + Build.VERSION.SDK_INT + ")",
 				horizonOsVersion(),
+				ptsOffsetNs(),
+				frameCounts(),
 				notes));
 			// Drop the header the take started with; everything after it is a
 			// frame and is copied through untouched.

@@ -559,16 +559,53 @@ The camera record's first line is the header:
  "horizon_os_version":"…","notes":[…]}
 ```
 
-and every later line is one frame:
+and every later line is one captured frame, in capture order:
 
 ```json
-{"cam":"L","t_device_ns":123456789012345,"exposure_ns":4000000,"frame":7,"t_xr_ns":…}
+{"cam":"L","t_device_ns":123456789012345,"exposure_ns":4000000,"frame":7,"capture":7,"pts_us":…,"t_xr_ns":…}
+{"cam":"L","t_device_ns":123456789045678,"exposure_ns":4000000,"dropped":true,"capture":8}
 ```
 
 A field the camera did not publish is written as JSON `null`, never as a
 plausible substitute. The header is rewritten when the take stops, so notes that
 only exist afterwards — a camera that dropped out, an encoder that produced
 nothing — are in the header a reader looks at first.
+
+### How a line joins to a video frame
+
+This is the contract, and it is the same ordinal rule the host side uses:
+
+> **The n-th record for a camera that does not carry `"dropped": true` is the
+> n-th frame of that camera's video.** Its `t_device_ns` is the authoritative
+> time. The container's presentation timestamp is recorded beside it as
+> `pts_us`, as evidence, and is never the join key.
+
+It has to be a rule rather than an observation, because two things break the
+obvious readings:
+
+- **PTS is not the sensor timestamp.** Android compensates the timebase of
+  buffers that go straight from a `REALTIME` camera into a video encoder, so the
+  two need not even be on the same clock. What they share is a *constant*
+  offset; the take measures it from its first paired frame and records it as
+  `video_pts_offset_ns`, which is also how it detects a dropped frame.
+- **A capture is not a video frame.** Buffers travel from the camera to the
+  encoder's input surface through a queue, and an encoder that falls behind
+  simply does not consume some of them. Those frames are captured, timestamped,
+  and never encoded.
+
+So records are written when a frame comes out of the *encoder*, not when it was
+captured, and a capture that never got there is emitted **in place** — in
+capture order, with its sensor time, marked `"dropped": true` and carrying no
+`"frame"`. Anything still queued when the take stops is emitted the same way. A
+frame that reached the video without a capture result keeps its ordinal and is
+marked `"unmatched": true`, because leaving it out would shift every later frame
+by one.
+
+The header states the rule (`frame_alignment`, `frame_alignment_rule`) and
+carries `frame_counts` per camera — captured, encoded, dropped, unmatched — so
+a reader can check the arithmetic before trusting a take. The pairing itself is
+a pure class with tests covering dropped frames, a rebased timebase, a take that
+ends mid-flight, and jitter within half a frame interval.
 
 ### The clock question, and how it is answered
 
@@ -612,9 +649,8 @@ Two consequences worth knowing before reading a take:
 - The **video's** presentation timestamps are not always the sensor timestamps.
   Android documents that it compensates the timebase when buffers go straight
   from a `REALTIME` camera into a video encoder, which is exactly the path a
-  take uses. So join a frame line to a video frame **by order**, and use PTS
-  only as a cross-check; `video_pts_equals_t_device_ns` in the header says which
-  case a given take is.
+  take uses. That is why the join is ordinal and `pts_us` is only ever evidence
+  — see *How a line joins to a video frame* above.
 
 ### Meta Passthrough Camera Access: what is documented, and what is not
 
@@ -745,11 +781,13 @@ needs v74 (v76 for the raw Camera2 path this take uses) and passthrough enabled.
 | 4 | Stop | `wivrnctl take-device stop` | detail names the camera count, the elapsed time and the microphone frame count | A stop that reports zero microphone frames means the WiVRn microphone was not streaming (see the limit above), not that the tee is broken. |
 | 5 | Pull | `wivrnctl recorder list`, then `recorder pull` each of the five names into `~/Videos/take` | all five transfer, each with a matching digest | `cameras/…` refused means the whitelist extension did not deploy — the APK and the server are not a matched pair. |
 | 6 | Timestamps monotone | `jq -c 'select(.cam=="L") \| .t_device_ns' hypxrtake-*-cameras.jsonl \| sort -c -n && echo monotone` | prints `monotone`; same for `R` | Out-of-order sensor timestamps would break every downstream reprojection. |
+| 6a | Ordinal rule holds | count `select(.cam=="L" and (.dropped\|not))` lines against `ffprobe -count_frames` on `camL.mp4`, and check `.frame_counts` in the header adds up | the two counts are equal, and `captured = encoded + dropped` | This is the join the whole offline composite rests on. If the counts disagree, do not compose from this take until the disagreement is explained. |
 | 7 | Cadence | count lines per camera and divide by the take's length | close to the requested 30 fps | Well below it: the camera did not sustain the rate under encode load. Note the number; it is the budget answer. |
 | 8 | Intrinsics present | `jq '.intrinsics.L \| {fx,fy,cx,cy,distortion,pre_correction_active_array}' <first line>` | `fx`/`fy`/`cx`/`cy` non-null, array rectangle present | `null` intrinsics mean the offline compositor cannot project this take; record it, it is a documented unknown. |
 | 9 | Extrinsics and reference | `jq '.extrinsics_head_to_camera, .timestamp_source, .t_device_ns_domain'` | `pos`/`quat` non-null, and **write down `reference` and `timestamp_source`** | These two values are the entire clock/pose contract and nobody has published them for a Quest. This row is the point of the run. |
 | 10 | Clock sanity | compare `clock_anchor.boottime_ns - clock_anchor.monotonic_ns` against the headset's uptime-minus-awake | a plausible suspend gap | A gap of zero on a headset that has slept means one of the readings is not the clock it claims to be. |
-| 11 | Video joins | `ffprobe -show_entries frame=pkt_pts_time -select_streams v:0` on `camL.mp4`, against the L frame lines | frame counts agree; PTS matches `t_device_ns` **only** when `video_pts_equals_t_device_ns` is true | A mismatch when it is `true` means Android rebased anyway — record it and join by order. |
+| 11 | PTS offset measured | `jq '.video_pts_offset_ns, .video_pts_equals_t_device_ns' <first line>` | an offset of 0 for a `CLOCK_MONOTONIC` camera, and a large constant one for a `REALTIME` camera | This is the number that says whether Android rebased the encoder's timebase, which nobody has published for a Quest. Either answer is fine — the join is ordinal — but write it down. |
+| 11a | Dropped frames | `jq -c 'select(.dropped)' hypxrtake-*-cameras.jsonl \| wc -l` | ideally 0; whatever it is, it is the encoder's real headroom at this size | A nonzero count is not corruption — those frames are marked and skipped — but it is the budget number for row 13. |
 | 12 | Mic audible | play `hypxrtake-<id>-mic.wav`; `jq . hypxrtake-<id>-mic.json` | the wearer's voice is audible; `frames_dropped` is 0 and `sample_rate_hz`/`channels` match the session | Nonzero `frames_dropped` means the writer could not keep up with the audio callback — note the count, it is a real-time budget number. |
 | 13 | Judder | the wearer says, during step 3, whether the world judders and whether HypXRland monitors keep updating; afterwards check the stereo invariants from the truth matrix | no judder, monitors keep updating, two eye quads with correct `imageRect` halves | **A take that produces beautiful files and a juddering wearer is a failed take.** Say so in the result, in the wearer's words, and retry with `--camera-size 640x480` before concluding the feature is unusable. |
 | 14 | Thermals | note the headset's temperature and any Horizon thermal warning after two consecutive 5-minute takes; repeat step 13's judder question on the second one | no thermal notice, judder unchanged | Meta publishes no thermal figures for PCA. Two encoders plus a decode is the heaviest thing this client has ever asked of the XR2, and a take that is fine for 30 s and not for 5 minutes is the outcome that decides whether takes are a filming tier or a clip tier. |
@@ -990,6 +1028,10 @@ What host-side and JVM work does establish:
   permission policy, the JSONL header and frame lines, the take's file naming
   and the WAV header are covered by tests, and the recorder assertions actually
   run now;
+- the ordinal join is covered against a model that counts video frames
+  independently: dropped frames, a rebased container timebase, a take that ends
+  with frames still in flight, an encoded frame with no capture result, and a
+  bounded backlog;
 - the server, `wivrnctl` and the recorder-enabled APK build, and the new
   options parse.
 

@@ -36,7 +36,9 @@ public class HypxrCameraRecordTest
 		HypxrTakeSettings settings = new HypxrTakeRequest(true, true, 1280, 960).resolve(1280, 960);
 		return HypxrCameraRecord.header("hypxrtake-20260817-101112-004", settings, left, right,
 			timestampSource, boottime, anchor, 30, "video/avc", 10000000,
-			"14 (SQ3A.220605.009.A1, sdk 34)", "83.0.0.123", Arrays.asList("a note"));
+			"14 (SQ3A.220605.009.A1, sdk 34)", "83.0.0.123", Long.valueOf(0),
+			"{\"L\":{\"captured\":10,\"encoded\":10,\"dropped\":0,\"unmatched\":0}}",
+			Arrays.asList("a note"));
 	}
 
 	@Test
@@ -91,14 +93,33 @@ public class HypxrCameraRecordTest
 	@Test
 	public void aFrameLineIsOneJsonObjectPerCapture()
 	{
-		String line = HypxrCameraRecord.frame("L", 123456789012345L, 4000000L, 7, Long.valueOf(99L));
-		assertEquals("{\"cam\":\"L\",\"t_device_ns\":123456789012345,\"exposure_ns\":4000000,\"frame\":7,\"t_xr_ns\":99}\n", line);
+		HypxrFramePairing pairing = new HypxrFramePairing(30);
+		pairing.capture(123456789012345L, 4000000L);
+		HypxrFramePairing.Record record = pairing.encoded(123456789012L).get(0);
+		String line = HypxrCameraRecord.frame("L", record, Long.valueOf(99L));
+		assertEquals("{\"cam\":\"L\",\"t_device_ns\":123456789012345,\"exposure_ns\":4000000," +
+			"\"frame\":0,\"capture\":0,\"pts_us\":123456789012,\"t_xr_ns\":99}\n", line);
 	}
 
 	@Test
-	public void aFrameWithNoAnchorOmitsTheConvertedStamp()
+	public void aDroppedFrameCarriesNoFrameIndex()
 	{
-		String line = HypxrCameraRecord.frame("R", 5, -1, 0, null);
-		assertEquals("{\"cam\":\"R\",\"t_device_ns\":5,\"exposure_ns\":-1,\"frame\":0}\n", line);
+		// The whole ordinal rule rests on this: a record with "dropped" has no
+		// video frame, so it is not one of the n counted by the compositor.
+		HypxrFramePairing pairing = new HypxrFramePairing(30);
+		pairing.capture(1_000_000_000L, 4000000L);
+		String line = HypxrCameraRecord.frame("R", pairing.finish().get(0), null);
+		assertEquals("{\"cam\":\"R\",\"t_device_ns\":1000000000,\"exposure_ns\":4000000," +
+			"\"dropped\":true,\"capture\":0}\n", line);
+	}
+
+	@Test
+	public void theHeaderStatesTheAlignmentRule()
+	{
+		String line = header("UNKNOWN", false, HypxrClockAnchor.NONE, calibration("L"), calibration("R"));
+		assertTrue(line, line.contains("\"frame_alignment\":\"ordinal\""));
+		assertTrue(line, line.contains("without \\\"dropped\\\":true is the n-th frame"));
+		assertTrue(line, line.contains("\"video_pts_offset_ns\":0"));
+		assertTrue(line, line.contains("\"frame_counts\":{\"L\":{\"captured\":10"));
 	}
 }
