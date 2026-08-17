@@ -1,0 +1,305 @@
+/*
+ * WiVRn VR streaming
+ * Copyright (C) 2026  Andrew Gaspar <andrew.gaspar@outlook.com>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+// The .hypxrtake bundle format: names, records and the completeness rule.
+//
+// Everything here is pure -- no clock, no filesystem, no Vulkan, no monado --
+// because it is the contract the offline compositor is written against, and a
+// contract that can only be checked by running a headset is not a contract. The
+// take machinery that does have a clock and a GPU lives in
+// server/driver/hypxr_take.h and calls into this.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace wivrn
+{
+
+// ---------------------------------------------------------------- naming ----
+
+// "hypxrtake-YYYYMMDD-HHMMSS-mmm", the take_id that names the bundle and is
+// repeated inside its manifest. Local time, like every other user-facing name
+// this project produces; milliseconds are what keeps two takes started in the
+// same second apart.
+std::string take_id_from(const std::tm & local, int milliseconds);
+
+// "<take_id>.hypxrtake" -- the bundle directory name.
+std::string take_bundle_dirname(std::string_view take_id);
+
+// A take_id this build could itself have produced. Used to refuse to treat an
+// arbitrary directory as a bundle.
+bool is_valid_take_id(std::string_view take_id);
+
+// ---------------------------------------------------------------- records ---
+
+// Quaternion component order is x, y, z, w -- the OpenXR order, so a reader
+// never has to guess which convention a file was written in.
+struct take_pose
+{
+	std::array<float, 3> pos{};
+	std::array<float, 4> quat{0, 0, 0, 1};
+};
+
+// Tangents of the half-angles as OpenXR reports them, in radians, left/right/
+// up/down. Left and down are normally negative.
+struct take_fov
+{
+	float l = 0;
+	float r = 0;
+	float u = 0;
+	float d = 0;
+};
+
+struct take_eye
+{
+	take_pose pose;
+	take_fov fov;
+};
+
+// One line of telemetry.jsonl: one composited frame, whether or not its pixels
+// survived to the video.
+struct take_telemetry_record
+{
+	// Host CLOCK_MONOTONIC, the same clock family the stream timestamps are
+	// derived from before they are mapped into headset time.
+	int64_t t_host_ns = 0;
+	// Composited-frame index within the take, from 0, gap-free. The n-th
+	// frame in overlay/eyeN.mkv is the n-th record with dropped == false.
+	uint64_t frame = 0;
+	std::array<take_eye, 2> eyes{};
+	// The STAGE correction actually accumulated at this frame, or nothing
+	// when the runtime has never moved STAGE under this session. Recorded
+	// even though the correction is ingress-only: the compositor needs the
+	// tracking-origin story, not just the poses.
+	std::optional<take_pose> stage_correction;
+	// True for XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND.
+	bool alpha_blend = false;
+	// The frame was composited and stamped, but its pixels never reached the
+	// encoder -- readback queue full, or the encoder behind.
+	bool dropped = false;
+};
+
+std::string to_json(const take_telemetry_record &);
+
+// One line of clock.jsonl.
+struct take_clock_record
+{
+	int64_t t_host_ns = 0;
+	// device_clock - host_clock, as WiVRn's timesync estimator has it.
+	int64_t offset_ns = 0;
+	// Smoothed TCP round trip of the control connection, when the kernel
+	// will answer for it. Absent rather than zero when it will not.
+	std::optional<uint32_t> rtt_us;
+};
+
+std::string to_json(const take_clock_record &);
+
+// audio/app.json
+struct take_audio_sidecar
+{
+	int64_t start_t_host_ns = 0;
+	uint32_t sample_rate_hz = 0;
+	uint32_t channels = 0;
+	uint64_t frames_written = 0;
+	uint64_t frames_dropped = 0;
+};
+
+std::string to_json(const take_audio_sidecar &);
+
+// manifest.json. Written last, and only when complete: a manifest present means
+// the bundle is whole, so a take killed mid-flight leaves a directory with no
+// manifest and nothing has to be guessed about it.
+struct take_manifest
+{
+	std::string take_id;
+
+	std::string git_desc;
+	std::string protocol_version_hex; // "0x...." as the server prints it
+	std::string tree_commit;
+
+	bool source_overlay = false;
+	bool source_app_audio = false;
+	// Phase 2 sources. Present and false so a reader written against the
+	// full bundle does not have to special-case a Phase 1 take.
+	static constexpr bool source_cameras = false;
+	static constexpr bool source_mic = false;
+
+	uint32_t overlay_width = 0;
+	uint32_t overlay_height = 0;
+	std::string overlay_encoder;
+	uint32_t overlay_target_hz = 0;
+
+	std::vector<std::string> notes;
+};
+
+// Why this manifest may not be written, or nothing when it may. The rule is the
+// whole point of writing the manifest last, so it is stated once, here, and
+// tested.
+std::optional<std::string> take_manifest_refusal(const take_manifest &);
+
+std::string to_json(const take_manifest &);
+
+// ---------------------------------------------------------------- ffmpeg ----
+
+// The encoder command lines belong with the format, not with the GPU code that
+// happens to feed them: they are what decides whether overlay/eyeN.mkv carries
+// an alpha channel, and whether its n-th frame is still the n-th frame that was
+// written. Kept here so that can be checked without a headset.
+
+// Whether this build will accept the name as an overlay encoder.
+bool is_known_overlay_encoder(std::string_view);
+
+// Arguments after argv[0]. Reads raw RGBA from stdin; the destination path is
+// last.
+std::vector<std::string> take_overlay_ffmpeg_args(std::string_view encoder,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  uint32_t hz,
+                                                  uint32_t threads,
+                                                  const std::string & output);
+
+// Reads interleaved signed 16-bit PCM from stdin, writes flac.
+std::vector<std::string> take_audio_ffmpeg_args(uint32_t sample_rate_hz,
+                                                uint32_t channels,
+                                                const std::string & output);
+
+// ----------------------------------------------------------------- queues ---
+
+// A bounded ring that answers a full push by evicting the oldest element and
+// counting it. The compositor must never wait on a recorder, so this is the
+// only shape of back pressure a take is allowed to apply: none.
+//
+// Not thread safe by itself -- hypxr_take wraps it. Kept separate so the drop
+// accounting can be tested without threads.
+template <typename T>
+class drop_oldest_ring
+{
+	std::vector<T> slots;
+	size_t head = 0; // next to pop
+	size_t count = 0;
+	uint64_t dropped_count = 0;
+
+public:
+	explicit drop_oldest_ring(size_t capacity) :
+	        slots(capacity)
+	{}
+
+	size_t capacity() const
+	{
+		return slots.size();
+	}
+
+	size_t size() const
+	{
+		return count;
+	}
+
+	bool empty() const
+	{
+		return count == 0;
+	}
+
+	uint64_t dropped() const
+	{
+		return dropped_count;
+	}
+
+	// Returns false when an element had to be evicted to make room.
+	bool push(T value)
+	{
+		bool evicted = false;
+		if (capacity() == 0)
+		{
+			++dropped_count;
+			return false;
+		}
+		if (count == capacity())
+		{
+			head = (head + 1) % capacity();
+			--count;
+			++dropped_count;
+			evicted = true;
+		}
+		slots[(head + count) % capacity()] = std::move(value);
+		++count;
+		return not evicted;
+	}
+
+	std::optional<T> pop()
+	{
+		if (count == 0)
+			return std::nullopt;
+		T value = std::move(slots[head]);
+		head = (head + 1) % capacity();
+		--count;
+		return value;
+	}
+};
+
+// A bounded byte ring for PCM. The producer is a realtime audio callback, so a
+// full ring drops the arriving chunk whole rather than tearing it: a hole in
+// the recording is recoverable from the frame count, half a frame is not.
+class audio_drop_ring
+{
+	std::vector<uint8_t> buffer;
+	size_t frame_bytes;
+	size_t head = 0;
+	size_t count = 0; // bytes held
+	uint64_t dropped_frames_count = 0;
+
+public:
+	audio_drop_ring(size_t capacity_frames, size_t frame_size_bytes);
+
+	size_t frame_size() const
+	{
+		return frame_bytes;
+	}
+
+	size_t frames_held() const
+	{
+		return frame_bytes ? count / frame_bytes : 0;
+	}
+
+	uint64_t dropped_frames() const
+	{
+		return dropped_frames_count;
+	}
+
+	// Whole frames only. Returns the number of frames accepted, which is
+	// either all of them or none.
+	size_t push(const uint8_t * data, size_t bytes);
+
+	// Copies out up to max_bytes, truncated to whole frames. Returns bytes.
+	size_t pop(uint8_t * out, size_t max_bytes);
+};
+
+// ------------------------------------------------------------------ misc ----
+
+// Minimal JSON string escaping: the only strings a bundle carries are paths,
+// encoder names and notes, but a note quoting a caller's --out has to survive.
+std::string json_escape(std::string_view);
+
+} // namespace wivrn
