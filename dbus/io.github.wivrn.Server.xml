@@ -44,6 +44,26 @@
 			<arg type="s" name="Output" direction="out"/>
 		</method>
 
+		<!-- The device-side take: the headset's passthrough cameras and its raw
+		     microphone, recorded at their own sources instead of off the
+		     composited screen. Command is start, stop or status. Cameras, Mic,
+		     CameraWidth and CameraHeight are read for a start only; zero size
+		     means "the headset's own default" and the headset picks the closest
+		     size the OS offers that does not exceed the request. A successful
+		     call is not evidence that anything was granted: the take's JSONL
+		     header carries the request next to what the OS gave, and Detail
+		     names any source that could not run. -->
+		<method name="RecorderDeviceTake">
+			<arg type="s" name="Command" direction="in"/>
+			<arg type="b" name="Cameras" direction="in"/>
+			<arg type="b" name="Mic" direction="in"/>
+			<arg type="u" name="CameraWidth" direction="in"/>
+			<arg type="u" name="CameraHeight" direction="in"/>
+			<arg type="s" name="State" direction="out"/>
+			<arg type="s" name="Detail" direction="out"/>
+			<arg type="s" name="Output" direction="out"/>
+		</method>
+
 		<!-- Recordings on the headset: name, size in bytes, modification time
 		     (seconds since the epoch), and whether the capture is finished.
 		     Only finished recordings can be pulled. -->

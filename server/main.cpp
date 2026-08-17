@@ -270,6 +270,10 @@ void set_inhibitors_connected(bool connected);
 void fail_pending_recorder_requests(const char * error_name, const char * message);
 const char * recorder_error_name(wivrn::recorder_result result);
 guint arm_recorder_pull_timeout(uint64_t request_id);
+gboolean send_recorder_control(GDBusMethodInvocation * invocation,
+                               wivrn::recorder_command_kind command_kind,
+                               const wivrn::recorder_capture_request & capture,
+                               const wivrn::recorder_device_take_request & take);
 
 gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data);
 void stop_listening();
@@ -1051,7 +1055,9 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 	}
 
 	auto command_kind = magic_enum::enum_cast<recorder_command_kind>(command);
-	if (not command_kind)
+	// The take commands share the enum but not this method: they carry their
+	// own settings and are reached through RecorderDeviceTake.
+	if (not command_kind or *command_kind > recorder_command_kind::status)
 	{
 		g_dbus_method_invocation_return_dbus_error(
 		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "recorder command must be start, stop, or status");
@@ -1073,6 +1079,18 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 		return G_SOURCE_CONTINUE;
 	}
 
+	return send_recorder_control(invocation, *command_kind, capture, {});
+}
+
+// Dispatches one recorder_control packet and hangs the invocation on the same
+// pending-request table the plain recorder commands use: a device take answers
+// with the same recorder_status packet, so everything downstream of here --
+// timeout, disconnect handling, error mapping -- is already written.
+gboolean send_recorder_control(GDBusMethodInvocation * invocation,
+                               recorder_command_kind command_kind,
+                               const recorder_capture_request & capture,
+                               const recorder_device_take_request & take)
+{
 	const uint64_t request_id = allocate_recorder_request_id();
 	auto timeout_source = g_timeout_add_full(
 	        G_PRIORITY_DEFAULT,
@@ -1101,7 +1119,12 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 	        });
 	try
 	{
-		wivrn_ipc_socket_main_loop->send(to_headset::recorder_control{.request_id = request_id, .command = *command_kind, .capture = capture});
+		wivrn_ipc_socket_main_loop->send(to_headset::recorder_control{
+		        .request_id = request_id,
+		        .command = command_kind,
+		        .capture = capture,
+		        .take = take,
+		});
 	}
 	catch (const std::exception & e)
 	{
@@ -1112,6 +1135,76 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 		g_object_unref(invocation);
 	}
 	return G_SOURCE_CONTINUE;
+}
+
+gboolean on_handle_recorder_device_take(WivrnServer * skeleton,
+                                        GDBusMethodInvocation * invocation,
+                                        const gchar * command,
+                                        gboolean cameras,
+                                        gboolean mic,
+                                        guint camera_width,
+                                        guint camera_height,
+                                        gpointer user_data)
+{
+	if (not recorder_reachable(invocation))
+		return G_SOURCE_CONTINUE;
+
+	if (pending_recorder_requests.size() >= max_pending_recorder_requests)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.RecorderBusy", "too many recorder commands are awaiting responses");
+		return G_SOURCE_CONTINUE;
+	}
+
+	const std::string_view verb = command ? command : "";
+	recorder_command_kind command_kind;
+	if (verb == "start")
+		command_kind = recorder_command_kind::take_start;
+	else if (verb == "stop")
+		command_kind = recorder_command_kind::take_stop;
+	else if (verb == "status")
+		command_kind = recorder_command_kind::take_status;
+	else
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "take command must be start, stop, or status");
+		return G_SOURCE_CONTINUE;
+	}
+
+	const recorder_device_take_request take{
+	        .cameras = bool(cameras),
+	        .mic = bool(mic),
+	        .camera_width_px = camera_width,
+	        .camera_height_px = camera_height,
+	};
+
+	if (command_kind != recorder_command_kind::take_start and
+	    (take.cameras or take.mic or take.camera_width_px or take.camera_height_px))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "take settings can only be given to a start command");
+		return G_SOURCE_CONTINUE;
+	}
+
+	// A take that records nothing is a mistake worth naming rather than an
+	// empty success: it would produce a bundle with no sources in it.
+	if (command_kind == recorder_command_kind::take_start and not take.cameras and not take.mic)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "a take must record at least one of the cameras and the microphone");
+		return G_SOURCE_CONTINUE;
+	}
+
+	// A size is a pair. Half of one would silently become "the default" on the
+	// other axis, which is not what anybody asking for 1280x960 means.
+	if (bool(take.camera_width_px) != bool(take.camera_height_px))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "a camera size needs both a width and a height");
+		return G_SOURCE_CONTINUE;
+	}
+
+	return send_recorder_control(invocation, command_kind, {}, take);
 }
 
 gboolean on_handle_recorder_list(WivrnServer * skeleton, GDBusMethodInvocation * invocation, gpointer user_data)
@@ -1359,17 +1452,22 @@ gboolean on_handle_recorder_pull(WivrnServer * skeleton,
 		return G_SOURCE_CONTINUE;
 	}
 
+	// A take's camera video is named "cameras/<file>", so the destination can be
+	// one level below the directory the caller named. The temporary is derived
+	// from the destination rather than from the name, or the dot that hides it
+	// would land on the subdirectory instead of on the file.
 	const std::filesystem::path destination = directory / std::string(name);
-	const std::filesystem::path temporary = directory / ("." + std::string(name) + ".part");
+	const std::filesystem::path destination_directory = destination.parent_path();
+	const std::filesystem::path temporary = destination_directory / ("." + destination.filename().string() + ".part");
 
 	std::error_code error;
-	std::filesystem::create_directories(directory, error);
-	if (not std::filesystem::is_directory(directory))
+	std::filesystem::create_directories(destination_directory, error);
+	if (not std::filesystem::is_directory(destination_directory))
 	{
 		g_dbus_method_invocation_return_dbus_error(
 		        invocation,
 		        "io.github.wivrn.Server.InvalidRecorderOutput",
-		        ("cannot create " + directory.string() + ": " + error.message()).c_str());
+		        ("cannot create " + destination_directory.string() + ": " + error.message()).c_str());
 		return G_SOURCE_CONTINUE;
 	}
 
@@ -1647,6 +1745,7 @@ void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer
 	                 NULL);
 
 	g_signal_connect(dbus_server, "handle-recorder-command", G_CALLBACK(on_handle_recorder_command), NULL);
+	g_signal_connect(dbus_server, "handle-recorder-device-take", G_CALLBACK(on_handle_recorder_device_take), NULL);
 	g_signal_connect(dbus_server, "handle-recorder-list", G_CALLBACK(on_handle_recorder_list), NULL);
 	g_signal_connect(dbus_server, "handle-recorder-pull", G_CALLBACK(on_handle_recorder_pull), NULL);
 	g_signal_connect(dbus_server, "handle-take-command", G_CALLBACK(on_handle_take_command), NULL);
