@@ -61,6 +61,16 @@ final class HypxrCameraCalibration
 	String cameraSource;
 	String position;
 
+	/**
+	 * Every size the camera offered for an encoder surface, as "WxH".
+	 *
+	 * Recorded because "we asked for 1280x960 and the active array is
+	 * 1280x1280" was a live suspect after the first attended run, and nobody
+	 * could check it from the take: the list the camera actually published was
+	 * nowhere in the file.
+	 */
+	String offeredSizes;
+
 	int requestedWidth;
 	int requestedHeight;
 	int effectiveWidth;
@@ -95,6 +105,7 @@ final class HypxrCameraCalibration
 		out.append(",\"active_array\":").append(HypxrJson.ints(activeArray));
 		out.append(",\"sensor_orientation\":").append(sensorOrientation);
 		out.append(",\"rolling_shutter_skew_ns\":").append(rollingShutterSkewNs);
+		out.append(",\"offered_sizes\":").append(HypxrJson.string(offeredSizes));
 		out.append(",\"requested_size\":[").append(requestedWidth).append(',').append(requestedHeight).append(']');
 		out.append(",\"effective_size\":[").append(effectiveWidth).append(',').append(effectiveHeight).append(']');
 		out.append(",\"notes\":").append(HypxrJson.strings(notes));

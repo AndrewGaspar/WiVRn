@@ -36,7 +36,7 @@ public class HypxrCameraRecordTest
 		HypxrTakeSettings settings = new HypxrTakeRequest(true, true, 1280, 960).resolve(1280, 960);
 		return HypxrCameraRecord.header("hypxrtake-20260817-101112-004", settings, left, right,
 			timestampSource, boottime, anchor, 30, "video/avc", 10000000,
-			"14 (SQ3A.220605.009.A1, sdk 34)", "83.0.0.123", Long.valueOf(0),
+			"14 (SQ3A.220605.009.A1, sdk 34)", "83.0.0.123", "org.meumeu.wivrn.local (pid 1234)", Long.valueOf(0),
 			"{\"L\":{\"captured\":10,\"encoded\":10,\"dropped\":0,\"unmatched\":0}}",
 			Arrays.asList("a note"));
 	}
@@ -60,6 +60,9 @@ public class HypxrCameraRecordTest
 		assertTrue(line.contains("\"t_xr_ns_available\":true"));
 		assertTrue(line.contains("\"os_version\":\"14 (SQ3A.220605.009.A1, sdk 34)\""));
 		assertTrue(line.contains("\"horizon_os_version\":\"83.0.0.123\""));
+		// The process that opened the cameras: the difference between the run
+		// that failed and the one that should not.
+		assertTrue(line, line.contains("\"capture_process\":\"org.meumeu.wivrn.local (pid 1234)\""));
 		assertTrue(line.contains("\"quat_order\":\"xyzw\""));
 		assertTrue(line.contains("\"reference\":\"GYROSCOPE\""));
 		assertTrue(line.contains("\"pre_correction_active_array\":[0,0,1280,960]"));

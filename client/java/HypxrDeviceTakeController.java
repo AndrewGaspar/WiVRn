@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.Bundle;
 import android.util.Log;
 
 import java.io.File;
@@ -42,6 +43,63 @@ final class HypxrDeviceTakeController
 
 	private HypxrDeviceTakeController()
 	{
+	}
+
+	/**
+	 * The whole control surface of a take, called straight from the immersive
+	 * Activity's JNI entry point.
+	 *
+	 * There is no cross-process hop any more. The take runs in this process
+	 * because Horizon will not deliver passthrough frames to one without a
+	 * session, and its state therefore lives here too; a content-provider call
+	 * would have driven a second copy of it in the recorder's helper process,
+	 * which owns no cameras and would have started nothing.
+	 *
+	 * Returns the same bundle shape the recorder's control surface answers
+	 * with, because the native side reads them with one decoder.
+	 */
+	static Bundle command(Context context, int command, HypxrTakeRequest request, HypxrClockAnchor anchor)
+	{
+		if (!enabled(context))
+			return HypxrRecorderControlProvider.response(HypxrRecorderControlProvider.RESULT_UNSUPPORTED,
+				"recorder support is disabled in this APK", STATE.snapshot());
+		try
+		{
+			switch (command)
+			{
+				case 0:
+					if (!startFromControl(context, request, anchor))
+					{
+						HypxrRecorderStateMachine.Snapshot rejected = STATE.snapshot();
+						int result = HypxrRecorderControlProvider.resultCode(rejected.result);
+						return HypxrRecorderControlProvider.response(
+							result == HypxrRecorderControlProvider.RESULT_OK
+								? HypxrRecorderControlProvider.RESULT_REJECTED
+								: result,
+							rejected.detail, rejected);
+					}
+					break;
+				case 1:
+					stopFromControl(context);
+					break;
+				case 2:
+					break;
+				default:
+					return HypxrRecorderControlProvider.response(HypxrRecorderControlProvider.RESULT_REJECTED,
+						"unknown take command " + command, STATE.snapshot());
+			}
+			HypxrRecorderStateMachine.Snapshot snapshot = STATE.snapshot();
+			int result = command == 2
+				? HypxrRecorderControlProvider.resultCode(snapshot.result)
+				: HypxrRecorderControlProvider.RESULT_OK;
+			return HypxrRecorderControlProvider.response(result, snapshot.detail, snapshot);
+		}
+		catch (RuntimeException e)
+		{
+			Log.e(TAG, "take command " + command + " failed", e);
+			return HypxrRecorderControlProvider.response(HypxrRecorderControlProvider.RESULT_INTERNAL_ERROR,
+				e.toString(), STATE.snapshot());
+		}
 	}
 
 	static boolean enabled(Context context)

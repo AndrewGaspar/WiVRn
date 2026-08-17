@@ -37,6 +37,7 @@ final class HypxrCameraRecord
 	                     int videoBitRateBps,
 	                     String osVersion,
 	                     String horizonOsVersion,
+	                     String captureProcess,
 	                     Long ptsOffsetNs,
 	                     String frameCounts,
 	                     List<String> notes)
@@ -91,6 +92,10 @@ final class HypxrCameraRecord
 		out.append(",\"frame_counts\":").append(frameCounts == null ? "null" : frameCounts);
 		out.append(",\"os_version\":").append(HypxrJson.string(osVersion));
 		out.append(",\"horizon_os_version\":").append(HypxrJson.string(horizonOsVersion));
+		// Which process opened the cameras. The first attended run failed
+		// because it was not the one holding the immersive session, and a take
+		// that records the answer settles that question from the file.
+		out.append(",\"capture_process\":").append(HypxrJson.string(captureProcess));
 		out.append(",\"notes\":").append(HypxrJson.strings(notes == null ? new ArrayList<>() : notes));
 		out.append("}\n");
 		return out.toString();

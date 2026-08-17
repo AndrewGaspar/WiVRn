@@ -58,19 +58,14 @@ public class MainActivity extends android.app.NativeActivity
 	public android.os.Bundle hypxrDeviceTake(int command, boolean cameras, boolean mic, int cameraWidth, int cameraHeight,
 	                                         long xrTimeNs, long monotonicNs, long boottimeNs)
 	{
-		String method;
-		switch (command)
-		{
-			case 0: method = HypxrRecorderControlProvider.METHOD_TAKE_START; break;
-			case 1: method = HypxrRecorderControlProvider.METHOD_TAKE_STOP; break;
-			case 2: method = HypxrRecorderControlProvider.METHOD_TAKE_STATUS; break;
-			default: throw new IllegalArgumentException("unknown take command " + command);
-		}
-		android.net.Uri uri = android.net.Uri.parse("content://" + getPackageName() + ".hypxrrecorder.control");
-		android.os.Bundle extras = HypxrTakeExtras.toBundle(
+		// Called directly, not through the recorder's content provider. The
+		// take runs in this process now -- the one holding the immersive
+		// session, because Horizon will not deliver passthrough frames to any
+		// other -- and a provider call would have reached a second copy of the
+		// take's state living in the helper process, which starts nothing.
+		return HypxrDeviceTakeController.command(this, command,
 			new HypxrTakeRequest(cameras, mic, cameraWidth, cameraHeight),
 			new HypxrClockAnchor(xrTimeNs, monotonicNs, boottimeNs));
-		return getContentResolver().call(uri, method, null, extras);
 	}
 
 	private android.content.BroadcastReceiver BatteryInfoReceiver = null;
@@ -81,6 +76,11 @@ public class MainActivity extends android.app.NativeActivity
 		super.onCreate(savedInstanceState);
 
 		this.BatteryInfoReceiver = new BroadcastReceiver();
+
+		// A take interrupted by this process dying leaves ".partial" files; the
+		// provider used to recover that state, and it no longer owns it.
+		if (HypxrDeviceTakeController.enabled(this))
+			HypxrDeviceTakeController.recoverState(this);
 
 		this.registerReceiver(this.BatteryInfoReceiver, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
 	}

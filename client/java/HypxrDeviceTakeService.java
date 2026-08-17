@@ -90,6 +90,7 @@ public final class HypxrDeviceTakeService extends Service
 	private final Object recordLock = new Object();
 
 	private HandlerThread cameraThread;
+	private HandlerThread setupThread;
 	private Handler cameraHandler;
 	private HypxrTakeFiles files;
 	private HypxrTakeSettings settings;
@@ -124,14 +125,25 @@ public final class HypxrDeviceTakeService extends Service
 		}
 
 		startForeground(NOTIFICATION_ID, notification("Starting take"));
-		try
-		{
-			begin(intent);
-		}
-		catch (Exception e)
-		{
-			fail("take setup failed", e);
-		}
+
+		// Setup runs on the take's own thread, never here. This service lives
+		// in the process that holds the immersive session now, and configuring
+		// two encoders and opening two cameras is tens of milliseconds of work
+		// that has no business on the thread Android dispatches the activity's
+		// lifecycle and input on.
+		final Intent begin = intent;
+		setupThread = new HandlerThread("hypxr-take-setup");
+		setupThread.start();
+		new Handler(setupThread.getLooper()).post(() -> {
+			try
+			{
+				begin(begin);
+			}
+			catch (Exception e)
+			{
+				fail("take setup failed", e);
+			}
+		});
 		return START_NOT_STICKY;
 	}
 
@@ -363,6 +375,14 @@ public final class HypxrDeviceTakeService extends Service
 			readCalibration(characteristics);
 
 			List<int[]> offered = encoderSizes(characteristics);
+			StringBuilder offeredText = new StringBuilder();
+			for (int[] offeredSize: offered)
+			{
+				if (offeredText.length() > 0)
+					offeredText.append(' ');
+				offeredText.append(offeredSize[0]).append('x').append(offeredSize[1]);
+			}
+			calibration.offeredSizes = offeredText.toString();
 			int[] size = HypxrPassthroughCameras.chooseSize(offered, settings.cameraWidthPx, settings.cameraHeightPx, calibration.notes);
 			calibration.requestedWidth = settings.cameraWidthPx;
 			calibration.requestedHeight = settings.cameraHeightPx;
@@ -888,6 +908,7 @@ public final class HypxrDeviceTakeService extends Service
 			getResources().getInteger(R.integer.hypxr_take_camera_bit_rate),
 			Build.VERSION.RELEASE + " (" + Build.DISPLAY + ", sdk " + Build.VERSION.SDK_INT + ")",
 			horizonOsVersion(),
+			captureProcess(),
 			ptsOffsetNs(),
 			frameCounts(),
 			notes));
@@ -912,6 +933,26 @@ public final class HypxrDeviceTakeService extends Service
 				return offset;
 		}
 		return null;
+	}
+
+	/**
+	 * Which process opened the cameras.
+	 *
+	 * The first attended run failed because this was the recorder's helper
+	 * process, which holds no immersive session; a take that records the answer
+	 * makes that diagnosis a fact in the file rather than a deduction from a
+	 * log nobody kept.
+	 */
+	private String captureProcess()
+	{
+		try
+		{
+			return getApplicationInfo().processName + " (pid " + android.os.Process.myPid() + ")";
+		}
+		catch (RuntimeException e)
+		{
+			return null;
+		}
 	}
 
 	/** Per camera: captured, encoded, dropped before the encoder, unmatched. */
@@ -1063,6 +1104,12 @@ public final class HypxrDeviceTakeService extends Service
 			cameraHandler = null;
 		}
 
+		if (setupThread != null)
+		{
+			setupThread.quitSafely();
+			setupThread = null;
+		}
+
 		for (CameraStream stream: streams)
 			stream.flush();
 
@@ -1151,6 +1198,7 @@ public final class HypxrDeviceTakeService extends Service
 				getResources().getInteger(R.integer.hypxr_take_camera_bit_rate),
 				Build.VERSION.RELEASE + " (" + Build.DISPLAY + ", sdk " + Build.VERSION.SDK_INT + ")",
 				horizonOsVersion(),
+				captureProcess(),
 				ptsOffsetNs(),
 				frameCounts(),
 				notes));

@@ -129,24 +129,35 @@
             android:process=":hypxrrecorder"
             tools:ignore="MissingClass" />
 
-        <!-- The device-side take. Same process as the MediaProjection
-             recorder, deliberately not the immersive one: the take must not be
-             able to reach the frame loop even by accident. -->
+        <!-- The device-side take runs in the MAIN process, the one that holds
+             the immersive XrSession, and this is load-bearing rather than
+             tidy. In the first attended run it lived in the recorder's helper
+             process: the permission was granted, the cameras opened, every
+             characteristic came back with real values -- and then both cameras
+             were disconnected without ever delivering a frame. Horizon hands
+             the passthrough cameras to the app that is presenting, and a
+             helper process with a foreground service and no session is not
+             that app.
+
+             It keeps its own foreground service so the capture survives the
+             app losing focus, and no android:process, so it shares the
+             session's. Nothing here runs on the render thread: setup and every
+             camera callback are on the take's own HandlerThread. -->
         <service
             android:name="org.meumeu.wivrn.HypxrDeviceTakeService"
             android:enabled="@bool/hypxr_recorder_probe_enabled"
             android:exported="false"
             android:foregroundServiceType="camera"
-            android:process=":hypxrrecorder"
             tools:ignore="MissingClass" />
 
+        <!-- Also the main process now: it answers into the take's state, and
+             that state lives where the session does. -->
         <activity
             android:name="org.meumeu.wivrn.HypxrTakePermissionActivity"
             android:enabled="@bool/hypxr_recorder_probe_enabled"
             android:excludeFromRecents="true"
             android:exported="false"
             android:finishOnTaskLaunch="true"
-            android:process=":hypxrrecorder"
             android:taskAffinity=""
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             tools:ignore="MissingClass" />
