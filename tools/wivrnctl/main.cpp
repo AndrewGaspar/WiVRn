@@ -1303,7 +1303,14 @@ void take_stop(bool pull)
 	{
 		try
 		{
-			auto device_response = wait_for_device_take(bus, device_take_command(bus, "stop", {}));
+			// Ask before telling. A take the headset has already finished --
+			// because the wearer stopped it, or because this bundle is being
+			// finished a second time -- does not need stopping again, and
+			// saying so is cheaper than a refusal.
+			auto device_response = device_take_command(bus, "status", {});
+			if (device_response.state != "idle" and device_response.state != "unavailable")
+				device_response = wait_for_device_take(bus, device_take_command(bus, "stop", {}));
+
 			std::cout << "device take: " << device_response.state << std::endl;
 			if (not device_response.detail.empty())
 				std::cout << device_response.detail << std::endl;
@@ -1367,8 +1374,8 @@ void take_status()
 	if (association)
 	{
 		if (association->device_take_id.empty())
-			std::cout << "DEGRADED: host-only -- " << requested_sources(*association)
-			          << " were requested and the device-side take never started" << std::endl;
+			std::cout << "DEGRADED: host-only -- the device-side take ("
+			          << requested_sources(*association) << ") never started" << std::endl;
 		else if (not association->joined)
 			std::cout << "INCOMPLETE: device take " << association->device_take_id
 			          << " belongs to this bundle and is not joined into it yet" << std::endl;
