@@ -24,6 +24,7 @@
 #include "application.h"
 #include "configuration.h"
 #include "driver/app_pacer.h"
+#include "fov_watch.h"
 #include "server/ipc_server.h"
 #include "utils/load_icon.h"
 #include "utils/method.h"
@@ -912,6 +913,21 @@ void wivrn_session::operator()(from_headset::reference_space_changed && event)
 	                           &correction))
 		U_LOG_E("failed to apply the STAGE correction to the tracking origin");
 
+	// The compositor applies this correction to the pose it stamps on the stream, and the
+	// client submits the streamed frame as a world-space projection layer at exactly that
+	// pose. A rotation here therefore turns the whole rendered layer relative to the head,
+	// and whatever angle it turns by is a wedge of the display the layer no longer reaches
+	// -- which looks like a field of view that has been clipped on one side. Report the
+	// angles, in degrees, at a level the journal keeps.
+	{
+		xrt_vec3 euler{};
+		math_quat_to_euler_angles(&correction.orientation, &euler);
+		constexpr float rad_to_deg = 180.f / float(M_PI);
+		U_LOG_W("[fov] stage correction now pitch %+.2f yaw %+.2f roll %+.2f deg, offset [%+.3f %+.3f %+.3f] m",
+		        euler.x * rad_to_deg, euler.y * rad_to_deg, euler.z * rad_to_deg,
+		        correction.position.x, correction.position.y, correction.position.z);
+	}
+
 	U_LOG_I("headset STAGE reference space changed, accumulated correction now "
 	        "[%f %f %f] [%f %f %f %f]",
 	        correction.position.x,
@@ -1745,6 +1761,19 @@ std::pair<bool, std::optional<std::string>> wivrn_session::validate_headset_info
 
 		for (uint32_t i = 0; i < 2; i++)
 		{
+			// A reconnecting headset that announces a different fov is refused
+			// outright, and the session's stored fov is never updated, so this
+			// is the only place the new value can be seen at all. Log it before
+			// deciding: if a fov clip is being chased, whether the headset's own
+			// announcement moved is the first fact worth having.
+			const auto was = to_degrees(fov4{prev_info.fov[i].angleLeft, prev_info.fov[i].angleRight, prev_info.fov[i].angleUp, prev_info.fov[i].angleDown});
+			const auto now = to_degrees(fov4{info.fov[i].angleLeft, info.fov[i].angleRight, info.fov[i].angleUp, info.fov[i].angleDown});
+			if (was != now)
+				U_LOG_W("[fov] reconnect: headset_info eye %u changed, session " WIVRN_FOV_FMT " -> headset " WIVRN_FOV_FMT,
+				        i, WIVRN_FOV_ARGS(was), WIVRN_FOV_ARGS(now));
+			else
+				U_LOG_W("[fov] reconnect: headset_info eye %u unchanged " WIVRN_FOV_FMT, i, WIVRN_FOV_ARGS(now));
+
 			refuse |= prev_info.fov[i].angleDown != info.fov[i].angleDown;
 			refuse |= prev_info.fov[i].angleUp != info.fov[i].angleUp;
 			refuse |= prev_info.fov[i].angleRight != info.fov[i].angleRight;

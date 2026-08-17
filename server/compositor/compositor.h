@@ -24,6 +24,7 @@
 #include "util/comp_base.h"
 #include "util/u_logging.h"
 
+#include "driver/fov_watch.h"
 #include "encoder/encoder_settings.h"
 #include "foveation.h"
 #include "layer_squasher.h"
@@ -35,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <thread>
 
 namespace wivrn
@@ -96,6 +98,29 @@ private:
 
 	layer_squasher squasher;
 	wivrn::foveation foveation;
+
+	// What the stream is actually stamped with, per eye. The client reprojects
+	// the streamed frame into exactly this fov, so anything narrower than the
+	// display's leaves that much periphery uncovered -- passthrough, in an
+	// alpha-blended session. Watched on the frame thread, hence rate limited.
+	std::array<fov_divergence_watch, 2> stamped_fov_watches;
+	// The geometry that goes with the stamped fov: which of the two paths built
+	// the frame, the source rect each eye was sampled from, and whether the
+	// frame carries alpha. Logged only when one of them changes.
+	struct stamp_geometry
+	{
+		bool squashed;
+		bool alpha;
+		// Whether a STAGE correction was folded into the stamped pose. The
+		// client submits the streamed frame as a world-space projection
+		// layer at that pose, so a rotation in the correction turns the
+		// layer away from the head and uncovers a wedge of the display.
+		bool stage_corrected;
+		std::array<xrt_rect, 2> src_rect;
+
+		bool operator==(const stamp_geometry &) const;
+	};
+	std::optional<stamp_geometry> last_stamp_geometry;
 
 	std::array<std::unique_ptr<video_encoder>, 3> encoders;
 
@@ -174,6 +199,10 @@ private:
 	void encoder_work(std::stop_token);
 
 	void send_video_stream_description();
+	void log_stamped_fov(bool squashed,
+	                     const std::array<xrt_rect, 2> & src_rect,
+	                     bool stage_corrected,
+	                     const to_headset::video_stream_data_shard::view_info_t & view_info);
 
 public:
 	using base_t = xrt_compositor;

@@ -29,6 +29,7 @@
 #include "util/u_logging.h"
 #include "utils/method.h"
 
+#include "fov_watch.h"
 #include "xrt_cast.h"
 #include <cstdint>
 #include <stdio.h>
@@ -125,6 +126,19 @@ wivrn_hmd::wivrn_hmd(wivrn::wivrn_session * cnx,
 	// FOV from headset info packet
 	hmd->distortion.fov[0] = xrt_cast(info.fov[0]);
 	hmd->distortion.fov[1] = xrt_cast(info.fov[1]);
+
+	// The fov the headset announced once, at connect. Nothing downstream of here
+	// uses it to build a frame -- the stream is stamped with the per-frame fov
+	// instead -- so it is only ever a reference to compare the live values
+	// against. Logged at warning level on purpose: the server runs at the default
+	// XRT_LOG level, where info lines never reach the journal, and a fov that has
+	// to be read after the fact is worth two lines per connection.
+	for (uint32_t eye = 0; eye < 2; ++eye)
+	{
+		const auto & f = info.fov[eye];
+		const auto deg = to_degrees(fov4{f.angleLeft, f.angleRight, f.angleUp, f.angleDown});
+		U_LOG_W("[fov] connect: headset_info eye %u " WIVRN_FOV_FMT, eye, WIVRN_FOV_ARGS(deg));
+	}
 }
 
 xrt_result_t wivrn_hmd::get_tracked_pose(xrt_input_name name, int64_t at_timestamp_ns, xrt_space_relation * res)

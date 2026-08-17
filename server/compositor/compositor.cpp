@@ -322,6 +322,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *query_pool, 0);
 
 	bool flip_y = false;
+	bool squashed = false;
 	std::array<vk::ImageView, 2> src;
 	std::array<xrt_rect, 2> src_rect;
 	std::array<xrt_fov, 2> src_fov;
@@ -351,6 +352,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	else
 	{
 		// no fast-path, squash layers
+		squashed = true;
 		std::array<xrt_pose, 2> poses;
 		const auto extent = images[0].image.info().extent;
 		std::tie(poses, src_fov, src_rect) = squasher.do_layers(
@@ -394,7 +396,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	// applications see moves. Undo that here, or the world would be displayed at the old
 	// numeric coordinates in the new frame -- i.e. it would teleport, which is exactly the
 	// bug we are fixing.
-	if (auto to_client_stage = session.get_stage_correction_inverse())
+	auto to_client_stage = session.get_stage_correction_inverse();
+	if (to_client_stage)
 	{
 		for (int view = 0; view < 2; ++view)
 		{
@@ -403,6 +406,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 			view_info.pose[view] = xrt_cast(pose);
 		}
 	}
+
+	log_stamped_fov(squashed, src_rect, to_client_stage.has_value(), view_info);
 
 	image_barriers.push_back(
 	        vk::ImageMemoryBarrier2{
@@ -662,6 +667,74 @@ void compositor::encoder_work(std::stop_token tok)
 	}
 }
 
+bool compositor::stamp_geometry::operator==(const stamp_geometry & other) const
+{
+	const auto same_rect = [](const xrt_rect & a, const xrt_rect & b) {
+		return a.offset.w == b.offset.w and a.offset.h == b.offset.h and
+		       a.extent.w == b.extent.w and a.extent.h == b.extent.h;
+	};
+	return squashed == other.squashed and alpha == other.alpha and
+	       stage_corrected == other.stage_corrected and
+	       same_rect(src_rect[0], other.src_rect[0]) and same_rect(src_rect[1], other.src_rect[1]);
+}
+
+void compositor::log_stamped_fov(bool squashed,
+                                 const std::array<xrt_rect, 2> & src_rect,
+                                 bool stage_corrected,
+                                 const to_headset::video_stream_data_shard::view_info_t & view_info)
+{
+	// The last word on what the client will reproject into. Everything before
+	// this point can be argued about; this is the value that ships.
+	const int64_t now_ns = os_monotonic_get_ns();
+
+	for (size_t eye = 0; eye < 2; ++eye)
+	{
+		const auto & f = view_info.fov[eye];
+		const fov4 stamped{f.angleLeft, f.angleRight, f.angleUp, f.angleDown};
+		float delta_deg = 0;
+		switch (stamped_fov_watches[eye].observe(stamped, now_ns, &delta_deg))
+		{
+			case fov_divergence_watch::report::none:
+				break;
+			case fov_divergence_watch::report::first: {
+				const auto deg = to_degrees(stamped);
+				U_LOG_W("[fov] stream: first stamped fov, eye %zu " WIVRN_FOV_FMT, eye, WIVRN_FOV_ARGS(deg));
+				break;
+			}
+			case fov_divergence_watch::report::diverged: {
+				const auto was = to_degrees(stamped_fov_watches[eye].reference_fov());
+				const auto deg = to_degrees(stamped);
+				U_LOG_W("[fov] stream: eye %zu stamped fov moved %.2f deg, first " WIVRN_FOV_FMT " -> now " WIVRN_FOV_FMT,
+				        eye, delta_deg, WIVRN_FOV_ARGS(was), WIVRN_FOV_ARGS(deg));
+				break;
+			}
+		}
+	}
+
+	// The fov alone does not say how much of the frame was actually drawn into.
+	// Which path built it, the rect each eye was sampled from and whether the
+	// frame carries alpha decide that, and all three can change mid-session --
+	// a single projection layer takes the fast path and keeps the application's
+	// own fov, while any extra layer squashes and may substitute the tracked one.
+	const stamp_geometry geometry{
+	        .squashed = squashed,
+	        .alpha = view_info.alpha,
+	        .stage_corrected = stage_corrected,
+	        .src_rect = src_rect,
+	};
+	if (last_stamp_geometry and *last_stamp_geometry == geometry)
+		return;
+
+	last_stamp_geometry = geometry;
+	U_LOG_W("[fov] stream: geometry %s alpha=%d stage_corrected=%d src rect L %dx%d+%d+%d R %dx%d+%d+%d, encoded %ux%u per eye",
+	        squashed ? "squashed" : "fast-path",
+	        int(view_info.alpha),
+	        int(stage_corrected),
+	        src_rect[0].extent.w, src_rect[0].extent.h, src_rect[0].offset.w, src_rect[0].offset.h,
+	        src_rect[1].extent.w, src_rect[1].extent.h, src_rect[1].offset.w, src_rect[1].offset.h,
+	        images[0].image.info().extent.width, images[0].image.info().extent.height);
+}
+
 void compositor::send_video_stream_description()
 
 {
@@ -673,6 +746,10 @@ void compositor::send_video_stream_description()
 	get_display_refresh_rate(&desc.refresh_rate);
 	static_assert(std::tuple_size_v<decltype(settings)> == std::tuple_size_v<decltype(desc.codec)>);
 	std::ranges::transform(settings, desc.codec.begin(), &encoder_settings::codec);
+
+	U_LOG_W("[fov] stream setup: %ux%u per eye at %.1f Hz, refresh %.1f Hz",
+	        desc.width, desc.height, desc.frame_rate, desc.refresh_rate);
+
 	session.send_control(std::move(desc));
 }
 

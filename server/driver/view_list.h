@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "fov_watch.h"
 #include "pose_list.h"
 
 #include <array>
@@ -43,6 +44,10 @@ class view_list
 	XrViewStateFlags flags{};
 	std::array<xrt_pose, 2> poses;
 	std::array<xrt_fov, 2> fovs;
+	// The fov the headset reports per frame is what the whole stream is built
+	// from, so it is worth knowing when it stops matching the one it started
+	// with. One watch per eye: the periphery clip is asymmetric by nature.
+	std::array<fov_divergence_watch, 2> fov_watches;
 
 public:
 	void update_tracking(const from_headset::tracking & tracking, const clock_offset & offset);

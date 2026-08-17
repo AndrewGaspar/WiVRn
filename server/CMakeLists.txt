@@ -104,6 +104,7 @@ if (WIVRN_BUILD_SERVER)
 			driver/app_pacer.cpp
 			driver/clock_offset.cpp
 			driver/configuration.cpp
+			driver/fov_watch.cpp
 			driver/hand_joints_list.cpp
 			driver/hypxr_transfer_pacer.cpp
 			driver/pose_list.cpp
@@ -318,4 +319,14 @@ if (WIVRN_BUILD_TEST)
 	)
 	target_compile_features(transfer-pacer PRIVATE cxx_std_20)
 	target_include_directories(transfer-pacer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/driver)
+
+	# The fov divergence policy is the same kind of thing: which fov changes are
+	# worth a log line, and how often, decided in plain arithmetic with the clock
+	# passed in, so it runs without monado, vulkan or a headset.
+	add_executable(fov-watch
+		driver/fov_watch.cpp
+		driver/test/test_fov_watch.cpp
+	)
+	target_compile_features(fov-watch PRIVATE cxx_std_20)
+	target_include_directories(fov-watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/driver)
 endif()

@@ -18,6 +18,8 @@
  */
 
 #include "view_list.h"
+#include "os/os_time.h"
+#include "util/u_logging.h"
 #include "xrt_cast.h"
 
 namespace wivrn
@@ -31,10 +33,38 @@ void view_list::update_tracking(const from_headset::tracking & tracking, const c
 	std::lock_guard lock(mutex);
 	flags = tracking.view_flags;
 
+	const int64_t now_ns = os_monotonic_get_ns();
+
 	for (size_t eye = 0; eye < 2; ++eye)
 	{
 		poses[eye] = xrt_cast(tracking.views[eye].pose);
 		fovs[eye] = xrt_cast(tracking.views[eye].fov);
+
+		// This value is accepted verbatim, with no clamping and no sanity
+		// bound, and it is what every later stage -- xrLocateViews, the
+		// squasher, the fov stamped on the stream -- ends up using. Say so
+		// when it moves, and rate limit it: this runs on the tracking thread
+		// at the headset's tracking rate.
+		const auto & f = tracking.views[eye].fov;
+		const fov4 seen{f.angleLeft, f.angleRight, f.angleUp, f.angleDown};
+		float delta_deg = 0;
+		switch (fov_watches[eye].observe(seen, now_ns, &delta_deg))
+		{
+			case fov_divergence_watch::report::none:
+				break;
+			case fov_divergence_watch::report::first: {
+				const auto deg = to_degrees(seen);
+				U_LOG_W("[fov] tracking: first per-frame fov, eye %zu " WIVRN_FOV_FMT, eye, WIVRN_FOV_ARGS(deg));
+				break;
+			}
+			case fov_divergence_watch::report::diverged: {
+				const auto was = to_degrees(fov_watches[eye].reference_fov());
+				const auto deg = to_degrees(seen);
+				U_LOG_W("[fov] tracking: eye %zu drifted %.2f deg, first " WIVRN_FOV_FMT " -> now " WIVRN_FOV_FMT,
+				        eye, delta_deg, WIVRN_FOV_ARGS(was), WIVRN_FOV_ARGS(deg));
+				break;
+			}
+		}
 	}
 
 	head_poses.update_tracking(tracking, offset);
