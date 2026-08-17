@@ -219,6 +219,20 @@ enum class recorder_result : uint8_t
 	internal_error,
 };
 
+// Per-recording capture overrides, carried with a start command and ignored by
+// every other one. Zero means "keep what this APK was built with", so a host
+// that asks for nothing gets the build-time defaults.
+//
+// The headset owns the bounds: it clamps every nonzero value to its own guarded
+// maxima and writes both the request and the effective value into the
+// recording's JSON sidecar. A host must not assume a request was honoured.
+struct recorder_capture_request
+{
+	uint32_t max_width_px = 0; // aspect-preserving cap, never an upscale
+	uint32_t fps = 0;
+	uint32_t bitrate_bps = 0;
+};
+
 // One entry of the headset's recorder output directory.
 struct recorder_entry
 {
@@ -925,6 +939,8 @@ struct recorder_control
 {
 	uint64_t request_id;
 	recorder_command_kind command;
+	// Only read for a start command.
+	recorder_capture_request capture;
 };
 
 // Enumerate the headset's recorder output directory.

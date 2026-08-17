@@ -38,6 +38,44 @@ int main()
 	auto request_result = std::get<to_headset::recorder_control>(round_trip(request));
 	assert(request_result.request_id == 0xfedcba9876543210);
 	assert(request_result.command == recorder_command_kind::status);
+	// A command that carries no capture request must arrive as all-zero, which
+	// is what tells the headset to use its build-time defaults.
+	assert(request_result.capture.max_width_px == 0);
+	assert(request_result.capture.fps == 0);
+	assert(request_result.capture.bitrate_bps == 0);
+
+	to_headset::packets tuned_request = to_headset::recorder_control{
+	        .request_id = 1234,
+	        .command = recorder_command_kind::start,
+	        .capture = {
+	                .max_width_px = 3840,
+	                .fps = 60,
+	                .bitrate_bps = 24'000'000,
+	        },
+	};
+	auto tuned_result = std::get<to_headset::recorder_control>(round_trip(tuned_request));
+	assert(tuned_result.request_id == 1234);
+	assert(tuned_result.command == recorder_command_kind::start);
+	assert(tuned_result.capture.max_width_px == 3840);
+	assert(tuned_result.capture.fps == 60);
+	assert(tuned_result.capture.bitrate_bps == 24'000'000);
+
+	// Values a host has no business asking for still survive the wire intact:
+	// the clamp belongs to the headset, and a silent truncation here would hide
+	// what was actually requested from the recording's sidecar.
+	to_headset::packets absurd_request = to_headset::recorder_control{
+	        .request_id = 1235,
+	        .command = recorder_command_kind::start,
+	        .capture = {
+	                .max_width_px = 0xffffffff,
+	                .fps = 240,
+	                .bitrate_bps = 0xffffffff,
+	        },
+	};
+	auto absurd_result = std::get<to_headset::recorder_control>(round_trip(absurd_request));
+	assert(absurd_result.capture.max_width_px == 0xffffffff);
+	assert(absurd_result.capture.fps == 240);
+	assert(absurd_result.capture.bitrate_bps == 0xffffffff);
 
 	from_headset::packets response = from_headset::recorder_status{
 	        .request_id = 42,
