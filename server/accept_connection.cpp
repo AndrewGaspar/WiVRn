@@ -64,6 +64,12 @@ std::unique_ptr<wivrn::TCP> wivrn::accept_connection(wivrn_session & cnx, std::s
 					                   U_LOG_I("Received stop packet during reconnect, stopping");
 					                   cnx.request_stop();
 				                   },
+				                   [](const to_monado::take_control & request) {
+					                   // A take is host side: stopping one, or
+					                   // asking what it did, has to keep working
+					                   // after the headset has gone away.
+					                   handle_take_control(request);
+				                   },
 				                   [](auto &&) {
 					                   // Ignore request when no headset is connected
 				                   },

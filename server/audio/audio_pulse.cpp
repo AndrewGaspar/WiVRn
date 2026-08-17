@@ -1,6 +1,7 @@
 #include "audio_pulse.h"
 
 #include "../wivrn_ipc.h"
+#include "driver/hypxr_take.h"
 #include "driver/wivrn_session.h"
 #include "os/os_time.h"
 #include "util/u_logging.h"
@@ -338,10 +339,23 @@ struct pulse_device : public audio_device
 					remainder = size % sample_size; // data to keep for next iteration
 					size -= remainder;              // size of data to send
 
+					const int64_t now_ns = os_monotonic_get_ns();
+
+					// A take's copy of the application audio, taken
+					// before the packet exists: the last place the
+					// host has the pristine PCM. Never waits.
+					if (hypxr_take::active()) [[unlikely]]
+						hypxr_take::push_audio(
+						        buffer.data(),
+						        size_t(size),
+						        desc.speaker->sample_rate,
+						        desc.speaker->num_channels,
+						        now_ns);
+
 					try
 					{
 						session.send_control(wivrn::audio_data{
-						        .timestamp = session.get_offset().to_headset(os_monotonic_get_ns()),
+						        .timestamp = session.get_offset().to_headset(now_ns),
 						        .payload = std::span<uint8_t>(buffer.begin(), size),
 						});
 					}

@@ -43,6 +43,12 @@ static void handle_event_from_main_loop(wivrn::to_headset::recorder_control) {}
 static void handle_event_from_main_loop(wivrn::to_headset::recorder_list) {}
 static void handle_event_from_main_loop(to_monado::recorder_pull) {}
 static void handle_event_from_main_loop(to_monado::recorder_pull_cancel) {}
+// A take is host side and does not need a headset to be controllable: answer it
+// even while we are still waiting for one to finish its handshake.
+static void handle_event_from_main_loop(const to_monado::take_control & request)
+{
+	wivrn::handle_take_control(request);
+}
 
 static std::string clean_key(std::string key)
 {

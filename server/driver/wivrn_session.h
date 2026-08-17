@@ -188,6 +188,12 @@ public:
 		return stage_corrected.load(std::memory_order_acquire);
 	}
 
+	// The correction as currently accumulated, or nothing when the runtime
+	// has never moved STAGE. Takes the lock, so it is only called while a
+	// take is recording: the frame path itself still branches on nothing but
+	// the atomic above.
+	std::optional<xrt_pose> stage_correction_snapshot();
+
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns, int64_t now);
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns);
 
@@ -233,6 +239,7 @@ public:
 	void operator()(to_headset::recorder_list &&);
 	void operator()(to_monado::recorder_pull &&);
 	void operator()(to_monado::recorder_pull_cancel &&);
+	void operator()(to_monado::take_control &&);
 
 	// Called by the encoders every time a frame starts going out. Recording
 	// transfers share the radio with video, so they need to know.

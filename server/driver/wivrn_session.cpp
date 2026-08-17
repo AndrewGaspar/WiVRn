@@ -828,6 +828,17 @@ void wivrn_session::operator()(from_headset::user_presence_changed && event)
 	update_wear_state();
 }
 
+std::optional<xrt_pose> wivrn_session::stage_correction_snapshot()
+{
+	// The fast path first: the usual case is that the runtime never moved
+	// STAGE, and then there is nothing to lock for.
+	if (not stage_corrected.load(std::memory_order_acquire))
+		return std::nullopt;
+
+	std::lock_guard lock(stage_correction_mutex);
+	return stage_correction;
+}
+
 void wivrn_session::reset_stage_correction(const char * why)
 {
 	// The correction is integrated from deltas the client forwards. It is only meaningful
@@ -1426,6 +1437,11 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 	}
 }
 
+void wivrn_session::operator()(to_monado::take_control && request)
+{
+	handle_take_control(request);
+}
+
 void wivrn_session::operator()(to_monado::recorder_pull_cancel && request)
 {
 	if (not transfer or transfer->request_id != request.request_id)
@@ -1618,6 +1634,19 @@ void wivrn_session::run_net(std::stop_token stop)
 		try
 		{
 			connection->poll(*this, 20);
+
+			// A take records the host<->device clock relationship as
+			// WiVRn already estimates it, plus the kernel's round
+			// trip when it will answer for one. Free when no take is
+			// running, and rate limited to about 1 Hz inside.
+			if (hypxr_take::active()) [[unlikely]]
+			{
+				const auto offset = get_offset();
+				std::optional<uint32_t> rtt;
+				if (const auto sample = tcp_rtt_sample(connection->control_fd()))
+					rtt = sample->srtt_us;
+				hypxr_take::sample_clock(offset.b, offset.stable, rtt);
+			}
 		}
 		catch (const std::exception & e)
 		{

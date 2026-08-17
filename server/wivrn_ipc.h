@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "driver/hypxr_take.h"
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
 
@@ -79,6 +80,20 @@ struct recorder_pull_result
 	bool digest_valid;
 };
 
+// The answer to a take command. A take is entirely host side -- the headset is
+// never told about it and the protocol hash is untouched -- so this crosses only
+// the process boundary between the main loop, which owns D-Bus and path policy,
+// and the driver, which owns the compositor and the audio the take records.
+struct take_status
+{
+	uint64_t request_id;
+	wivrn::take_state state;
+	std::string detail;
+	std::string bundle_path;
+	uint64_t frames;
+	uint64_t frames_dropped;
+};
+
 using packets = std::variant<
         wivrn::from_headset::headset_info_packet,
         wivrn::from_headset::settings_changed,
@@ -89,6 +104,7 @@ using packets = std::variant<
         wivrn::from_headset::recorder_listing,
         recorder_pull_progress,
         recorder_pull_result,
+        take_status,
         headset_connected,
         headset_disconnected,
         headset_wear,
@@ -126,6 +142,21 @@ struct recorder_pull_cancel
 	uint64_t request_id;
 };
 
+// Start, stop or interrogate a .hypxrtake. output_directory is absolute and
+// already resolved by the main loop; the provenance strings are resolved there
+// too, because that is the process that knows what build it is.
+struct take_control
+{
+	uint64_t request_id;
+	wivrn::take_command_kind command;
+	std::string output_directory;
+	uint32_t overlay_hz;
+	std::string encoder;
+	std::string git_desc;
+	std::string tree_commit;
+	std::string protocol_version_hex;
+};
+
 using packets = std::variant<
         stop,
         disconnect,
@@ -134,7 +165,8 @@ using packets = std::variant<
         wivrn::to_headset::recorder_control,
         wivrn::to_headset::recorder_list,
         recorder_pull,
-        recorder_pull_cancel>;
+        recorder_pull_cancel,
+        take_control>;
 } // namespace to_monado
 
 extern std::optional<wivrn::typed_socket<wivrn::UnixDatagram, to_monado::packets, from_monado::packets>> wivrn_ipc_socket_monado;

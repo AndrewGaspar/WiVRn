@@ -18,6 +18,7 @@
 
 #include "audio_pipewire.h"
 
+#include "driver/hypxr_take.h"
 #include "driver/wivrn_session.h"
 #include "os/os_time.h"
 #include "util/u_logging.h"
@@ -501,10 +502,25 @@ void pipewire_device::speaker_process(void * self_v)
 	if (not data.data)
 		return;
 
+	const int64_t now_ns = os_monotonic_get_ns();
+
+	// The take's copy of the application audio is taken here, before the
+	// packet exists: this is the last place the host has the pristine PCM it
+	// is about to hand to the network. The tee never waits -- a take it
+	// cannot get into right now counts a hole rather than delaying the audio
+	// the wearer is hearing.
+	if (hypxr_take::active()) [[unlikely]]
+		hypxr_take::push_audio(
+		        (const uint8_t *)data.data + data.chunk->offset,
+		        data.chunk->size,
+		        self->desc.speaker->sample_rate,
+		        self->desc.speaker->num_channels,
+		        now_ns);
+
 	try
 	{
 		self->session.send_control(audio_data{
-		        .timestamp = self->session.get_offset().to_headset(os_monotonic_get_ns()),
+		        .timestamp = self->session.get_offset().to_headset(now_ns),
 		        .payload = std::span(
 		                (uint8_t *)data.data + data.chunk->offset,
 		                data.chunk->size),
