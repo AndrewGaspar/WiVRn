@@ -460,11 +460,23 @@ int main()
 			assert(contains(*quoted_joined, R"(and a \"]\" from the join)"));
 			assert(contains(*quoted_joined, "\"cameras\": true"));
 
-			// Rewriting twice is what a repeated join does, and it may not
-			// undo the first one
+			// Rewriting twice is what a repeated join does -- an
+			// interrupted one is finished by running it again -- so it may
+			// not undo the first one, and it may not pile up its notes
 			const auto twice = take_manifest_joined(*joined, nothing);
 			assert(twice);
 			assert(contains(*twice, "\"cameras\": true, \"mic\": true"));
+
+			const auto again = take_manifest_joined(*joined, r);
+			assert(again);
+			assert(*again == *joined);
+			const auto count = [](const std::string & haystack, const std::string & needle) {
+				size_t n = 0;
+				for (size_t at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1))
+					++n;
+				return n;
+			};
+			assert(count(*again, "joined device take hypxrtake-20260817-101200-431:") == 1);
 
 			// A manifest this build did not write is left alone rather than
 			// half-understood

@@ -16,6 +16,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "hypxr_recording_name.h"
+#include "hypxr_take_bundle.h"
+
 #include <CLI/CLI.hpp>
 #include <algorithm>
 #include <chrono>
@@ -23,7 +26,9 @@
 #include <ctime>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -31,6 +36,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 struct deleter
@@ -69,6 +75,18 @@ sd_bus_ptr get_user_bus()
 	return sd_bus_ptr(bus);
 }
 
+// A failed call, with the error name kept as well as the message. The name is
+// what tells "no headset" apart from "the wearer said no", and a take that has
+// to explain why it is recording less than it was asked for has to be able to
+// tell them apart.
+struct dbus_error : std::runtime_error
+{
+	std::string name;
+
+	dbus_error(std::string error_name, const std::string & message) :
+	        std::runtime_error(message), name(std::move(error_name)) {}
+};
+
 template <typename... Args>
 sd_bus_message_ptr call_method(const sd_bus_ptr & bus, const char * member, const char * signature, Args &&... args)
 {
@@ -77,7 +95,8 @@ sd_bus_message_ptr call_method(const sd_bus_ptr & bus, const char * member, cons
 	int ret = sd_bus_call_method(bus.get(), destination, path, interface, member, &error, &msg, signature, std::forward<Args>(args)...);
 	if (ret < 0)
 	{
-		std::runtime_error e(std::string("call to ") + member + " failed: " + error.message);
+		dbus_error e(error.name ? error.name : "",
+		             std::string("call to ") + member + " failed: " + (error.message ? error.message : strerror(-ret)));
 		sd_bus_error_free(&error);
 		throw e;
 	}
@@ -108,7 +127,8 @@ sd_bus_message_ptr call_slow_method(const sd_bus_ptr & bus, uint64_t timeout_use
 	ret = sd_bus_call(bus.get(), msg.get(), timeout_usec, &error, &reply);
 	if (ret < 0)
 	{
-		std::runtime_error e(std::string("call to ") + member + " failed: " + (error.message ? error.message : strerror(-ret)));
+		dbus_error e(error.name ? error.name : "",
+		             std::string("call to ") + member + " failed: " + (error.message ? error.message : strerror(-ret)));
 		sd_bus_error_free(&error);
 		throw e;
 	}
@@ -143,6 +163,17 @@ std::string get_property_string(const sd_bus_ptr & bus, const char * member)
 	std::string res(val);
 	free(val);
 	return res;
+}
+
+bool get_property_bool(const sd_bus_ptr & bus, const char * member)
+{
+	auto msg = get_property(bus, member, "b");
+
+	int value = 0;
+	int ret = sd_bus_message_read(msg.get(), "b", &value);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), std::string("read property ") + member + " failed");
+	return value != 0;
 }
 
 template <typename... Args>
@@ -478,36 +509,14 @@ take_response take_command(const sd_bus_ptr & bus,
 	return {state, detail, path, frames, frames_dropped};
 }
 
-void take(const char * command, const std::string & output, uint32_t overlay_hz, const std::string & encoder)
+void print_take_report(const take_response & response, bool with_frames)
 {
-	auto bus = get_user_bus();
-	auto response = take_command(bus, command, output, overlay_hz, encoder);
-
-	// Stopping is asynchronous: the encoders are still muxing and the manifest,
-	// which is what makes the bundle complete, has not been written yet. Wait
-	// for the take to settle so the path reported here is a finished bundle.
-	if (std::string_view(command) == "stop")
-	{
-		using namespace std::chrono_literals;
-		constexpr auto poll_interval = 200ms;
-		constexpr int poll_attempts = 150; // 30 s: an eye encoder's queue can be that deep
-
-		for (int i = 0; i < poll_attempts and response.state == "stopping"; ++i)
-		{
-			std::this_thread::sleep_for(poll_interval);
-			response = take_command(bus, "status", "", 0, "");
-		}
-
-		if (response.state == "stopping")
-			std::cerr << "the take is still finalizing; run 'wivrnctl take status' for the final bundle" << std::endl;
-	}
-
 	std::cout << response.state << std::endl;
 	if (not response.detail.empty())
 		std::cout << response.detail << std::endl;
 	if (not response.path.empty())
 		std::cout << "bundle: " << response.path << std::endl;
-	if (std::string_view(command) != "start" and response.frames)
+	if (with_frames and response.frames)
 		std::cout << response.frames << " composited frames, "
 		          << response.frames_dropped << " without video" << std::endl;
 }
@@ -561,11 +570,17 @@ void parse_camera_size(device_take_options & options)
 	options.camera_height = number(options.camera_size.substr(separator + 1));
 }
 
-void device_take(const char * command, device_take_options options = {})
+struct device_take_response
 {
-	parse_camera_size(options);
+	std::string state;
+	std::string detail;
+	// The take id the headset chose. It names every file the take writes, so
+	// this is what makes the two halves joinable later.
+	std::string output;
+};
 
-	auto bus = get_user_bus();
+device_take_response device_take_command(const sd_bus_ptr & bus, const char * command, const device_take_options & options)
+{
 	auto response = call_method(bus, "RecorderDeviceTake", "sbbuu", command,
 	                            int(options.cameras), int(options.mic),
 	                            options.camera_width, options.camera_height);
@@ -577,6 +592,13 @@ void device_take(const char * command, device_take_options options = {})
 	if (ret < 0)
 		throw std::system_error(-ret, std::system_category(), "failed to read take response");
 
+	return {state, detail, output};
+}
+
+// The headset's own word about what it granted, printed for the low-level verb
+// and for the device half of a unified take alike.
+void print_device_take(const device_take_options & options, const device_take_response & response)
+{
 	if (not options.empty())
 	{
 		std::cout << "requested take:";
@@ -589,11 +611,19 @@ void device_take(const char * command, device_take_options options = {})
 		std::cout << " (the headset grants what it can; the take's -cameras.jsonl header has the effective values)" << std::endl;
 	}
 
-	std::cout << state << std::endl;
-	if (*detail)
-		std::cout << detail << std::endl;
-	if (*output)
-		std::cout << "take: " << output << std::endl;
+	std::cout << response.state << std::endl;
+	if (not response.detail.empty())
+		std::cout << response.detail << std::endl;
+	if (not response.output.empty())
+		std::cout << "take: " << response.output << std::endl;
+}
+
+void device_take(const char * command, device_take_options options = {})
+{
+	parse_camera_size(options);
+
+	auto bus = get_user_bus();
+	print_device_take(options, device_take_command(bus, command, options));
 }
 
 struct recording
@@ -680,21 +710,6 @@ void recorder_list()
 	print_table({"Recording", "Size", "Modified", "State"}, rows);
 }
 
-// True for the files a device-side take produces. They are named and pulled
-// individually, and none of them has a per-file sidecar.
-bool is_take_file(const std::string & name)
-{
-	return name.starts_with("hypxrtake-") or name.starts_with("cameras/");
-}
-
-// The sidecar the recorder writes next to a finished capture
-std::string sidecar_of(const std::string & name)
-{
-	if (not name.ends_with(".mp4") or is_take_file(name))
-		return {};
-	return name.substr(0, name.size() - 4) + ".json";
-}
-
 std::filesystem::path default_output_directory()
 {
 	const char * home = getenv("HOME");
@@ -742,8 +757,9 @@ void recorder_pull(std::string name, bool latest, std::string directory, bool wh
 			if (not value.complete)
 				continue;
 			// A take is several files that belong together; "the latest one"
-			// is not a thing anybody means by it. Name them explicitly.
-			if (is_take_file(value.name))
+			// is not a thing anybody means by it. Name them explicitly, or
+			// let 'take stop' join them into a bundle.
+			if (wivrn::is_take_file_name(value.name))
 				continue;
 			if (not newest or std::tie(value.modified, value.name) > std::tie(newest->modified, newest->name))
 				newest = &value;
@@ -767,8 +783,9 @@ void recorder_pull(std::string name, bool latest, std::string directory, bool wh
 
 	pull_one(bus, name, directory, while_streaming);
 
-	// The sidecar is small and only interesting next to its recording
-	auto sidecar = sidecar_of(name);
+	// The sidecar is small and only interesting next to its recording. A
+	// take's files have none: their metadata is the take's shared record.
+	auto sidecar = wivrn::recording_sidecar_name(name);
 	if (sidecar.empty())
 		return;
 
@@ -780,6 +797,651 @@ void recorder_pull(std::string name, bool latest, std::string directory, bool wh
 	{
 		std::cerr << "sidecar not pulled: " << e.what() << std::endl;
 	}
+}
+
+// ------------------------------------------------- one take, two machines ---
+//
+// A full-fidelity take is recorded in two places at once: this host records the
+// overlay, the application audio and the telemetry, and the headset records the
+// passthrough cameras and the raw microphone. Nobody should have to run both
+// and remember which is which, so `take start` starts both, `take stop` stops
+// both and transfers the headset's half into the bundle, and `take status`
+// answers for both.
+//
+// The ordering is the whole design, because the failure that matters is the
+// host dying halfway through, and what it leaves behind has to be readable:
+//
+//   1. `take start` writes the association marker into the bundle before
+//      anything can have been transferred. A bundle that knows which device
+//      take belongs to it can be finished later; one that does not cannot.
+//   2. `take stop` stops the DEVICE half first -- its camera muxers finalize on
+//      the headset and take longer than the host's encoders -- then the host
+//      half, which writes manifest.json. From that instant the bundle is a
+//      valid host-only bundle: manifest present means complete, and the
+//      manifest claims no device sources.
+//   3. Only then are the device files transferred in. Each one lands under a
+//      hidden ".<name>.part" and is renamed only after its checksum matches, so
+//      a half-transferred file is never visible under a name anything discovers
+//      by.
+//   4. The manifest is rewritten LAST, to a temporary and renamed over, and
+//      only ever gains sources. So a manifest can never claim a file that is
+//      not there. It can lag behind one that is -- a crash between the rename
+//      and the rewrite leaves files nothing claims -- and `take join` heals
+//      exactly that, by re-running the join over a bundle that already has
+//      most of it.
+
+// A device-side take is stopping when its own muxers are still finishing.
+// Same shape as the recorder's wait, and the same reason.
+device_take_response wait_for_device_take(const sd_bus_ptr & bus, device_take_response response)
+{
+	using namespace std::chrono_literals;
+	constexpr auto poll_interval = 200ms;
+	constexpr int poll_attempts = 150; // 30 s, as for the host half
+
+	for (int i = 0; i < poll_attempts and response.state == "stopping"; ++i)
+	{
+		std::this_thread::sleep_for(poll_interval);
+		response = device_take_command(bus, "status", {});
+	}
+	return response;
+}
+
+std::filesystem::path association_path(const std::filesystem::path & bundle)
+{
+	return bundle / std::string(wivrn::take_device_association_filename);
+}
+
+// Written to a temporary and renamed, like everything else that says something
+// about a bundle: a marker that was half written is a marker that lies.
+bool write_association(const std::filesystem::path & bundle, const wivrn::take_device_association & association)
+{
+	const auto destination = association_path(bundle);
+	const auto temporary = std::filesystem::path(destination.string() + ".new");
+
+	{
+		std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+		out << to_json(association);
+		out.flush();
+		if (not out)
+			return false;
+	}
+
+	std::error_code ec;
+	std::filesystem::rename(temporary, destination, ec);
+	return not ec;
+}
+
+std::optional<wivrn::take_device_association> read_association(const std::filesystem::path & bundle)
+{
+	std::ifstream in(association_path(bundle), std::ios::binary);
+	if (not in)
+		return std::nullopt;
+
+	const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+	return wivrn::parse_take_device_association(text);
+}
+
+std::string requested_sources(const wivrn::take_device_association & association)
+{
+	if (association.cameras and association.mic)
+		return "passthrough cameras and the microphone";
+	if (association.cameras)
+		return "the passthrough cameras";
+	if (association.mic)
+		return "the microphone";
+	return "nothing";
+}
+
+// Unmissable, on stderr, and never fatal: a take that could not film the room
+// is still a take, and the host half is already recording by the time this is
+// printed.
+void warn_loudly(const std::vector<std::string> & lines)
+{
+	static constexpr std::string_view rule = "!! ==================================================================";
+
+	std::cerr << std::endl
+	          << rule << std::endl;
+	for (const auto & line: lines)
+		std::cerr << "!! " << line << std::endl;
+	std::cerr << rule << std::endl
+	          << std::endl;
+}
+
+// Which of the three things went wrong, in the words somebody can act on. The
+// D-Bus error name is what separates them; the message alone does not.
+std::string device_take_refusal(const std::exception & e)
+{
+	const auto * error = dynamic_cast<const dbus_error *>(&e);
+	const std::string name = error ? error->name : "";
+
+	if (name == "io.github.wivrn.Server.RecorderUnavailable")
+		return "no headset: nothing is connected to record the room with";
+	if (name == "io.github.wivrn.Server.RecorderDisconnected")
+		return "the headset disconnected while the request was in flight";
+	if (name == "io.github.wivrn.Server.RecorderUnsupported")
+		return "the connected headset's app cannot record a device-side take";
+	if (name == "io.github.wivrn.Server.RecorderEncryptionRequired")
+		return "recorder control needs an encrypted headset connection";
+	if (name == "io.github.wivrn.Server.RecorderRejected")
+		return "the headset refused the take: camera permission not granted, or a take is already running";
+	if (name == "io.github.wivrn.Server.RecorderTimeout")
+		return "the headset did not answer in time";
+	return "the device-side take was refused";
+}
+
+void warn_device_half_did_not_start(const wivrn::take_device_association & association)
+{
+	warn_loudly({"WARNING: this take will not include the headset's own sources.",
+	             "",
+	             "  requested:  " + requested_sources(association),
+	             "  did not start: the device-side take",
+	             "  because:    " + association.detail,
+	             "",
+	             "The host half IS recording: overlay, application audio and",
+	             "telemetry. It will NOT include the passthrough cameras or the",
+	             "microphone, and no amount of stopping it later will add them.",
+	             "The bundle's manifest will say sources.cameras=false,",
+	             "sources.mic=false and carry a note saying why."});
+}
+
+// The names this take's files would have, in the order they are worth
+// transferring: the small records first, so an interrupted join still leaves
+// the timeline behind and only the video has to be fetched again.
+std::vector<std::string> device_take_pull_order(const wivrn::take_device_files & files)
+{
+	return {files.cameras_record, files.mic_audio, files.mic_sidecar, files.camera_left, files.camera_right};
+}
+
+// Rewrites the bundle's manifest so that it describes the device half too.
+// Last, always: this is the moment the bundle starts claiming those files.
+bool rewrite_manifest(const std::filesystem::path & bundle, const wivrn::take_join_result & result)
+{
+	const auto manifest = bundle / "manifest.json";
+
+	std::ifstream in(manifest, std::ios::binary);
+	if (not in)
+	{
+		std::cerr << "the bundle has no manifest.json, so the host half never finished; "
+		             "the device files were joined into it anyway, and nothing claims them"
+		          << std::endl;
+		return false;
+	}
+	const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+	in.close();
+
+	const auto joined = wivrn::take_manifest_joined(text, result);
+	if (not joined)
+	{
+		std::cerr << "manifest.json is not one this build wrote, so it was left alone; "
+		             "the device files are in the bundle but the manifest does not claim them"
+		          << std::endl;
+		return false;
+	}
+
+	const auto temporary = bundle / ".manifest.json.new";
+	{
+		std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+		out << *joined;
+		out.flush();
+		if (not out)
+		{
+			std::cerr << "cannot write " << temporary.string() << std::endl;
+			return false;
+		}
+	}
+
+	std::error_code ec;
+	std::filesystem::rename(temporary, manifest, ec);
+	if (ec)
+	{
+		std::cerr << "cannot replace " << manifest.string() << ": " << ec.message() << std::endl;
+		return false;
+	}
+	return true;
+}
+
+// Transfers the files of one device take into a bundle. Small records first,
+// so an interrupted transfer still leaves the timeline behind and only the
+// video has to be fetched again. Returns false when something was left on the
+// headset, which is what makes the join worth running again.
+bool transfer_device_take(const sd_bus_ptr & bus,
+                          const std::filesystem::path & bundle,
+                          const wivrn::take_device_association & association,
+                          const wivrn::take_device_files & files,
+                          wivrn::take_join_result & result)
+{
+	std::vector<recording> listing;
+	try
+	{
+		listing = get_recordings(bus);
+	}
+	catch (const std::exception & e)
+	{
+		// Without the listing there is nothing to say about which files
+		// exist, so nothing is claimed about them either.
+		result.notes.push_back("device take " + association.device_take_id +
+		                       " could not be listed on the headset: " + e.what());
+		std::cerr << "cannot list the headset's recordings: " << e.what() << std::endl;
+		return false;
+	}
+
+	// A pull runs at full speed only when nothing else needs the radio. While
+	// a session is up it is deliberately throttled, and somebody watching a
+	// slow transfer should be told which of the two this is.
+	bool streaming = false;
+	try
+	{
+		streaming = get_property_bool(bus, "HeadsetConnected");
+	}
+	catch (const std::exception &)
+	{
+	}
+	bool said_why_it_is_slow = false;
+
+	bool complete = true;
+	bool any_camera_file = false;
+	bool any_mic_file = false;
+
+	for (const auto & name: device_take_pull_order(files))
+	{
+		const bool camera_file = name == files.cameras_record or name == files.camera_left or name == files.camera_right;
+
+		const auto landed = [&]() {
+			result.joined.push_back(name);
+			any_camera_file = any_camera_file or camera_file;
+			any_mic_file = any_mic_file or (name == files.mic_audio);
+		};
+
+		// Already here: an earlier join got this far. The server would
+		// refuse to overwrite it anyway, and counting it is what lets a
+		// repeated join finish rather than start again.
+		if (std::filesystem::exists(bundle / name))
+		{
+			std::cout << name << " is already in the bundle" << std::endl;
+			landed();
+			continue;
+		}
+
+		const auto entry = std::ranges::find_if(listing, [&](const recording & value) { return value.name == name; });
+		if (entry == listing.end())
+			continue; // the headset never wrote it; accounted for below
+		if (not entry->complete)
+		{
+			result.notes.push_back(name + " is still being written on the headset and was not joined");
+			std::cerr << name << " is still being written on the headset; not joined" << std::endl;
+			complete = false;
+			continue;
+		}
+
+		if (streaming and not std::exchange(said_why_it_is_slow, true))
+			std::cout << "the session is still streaming, so the transfer is throttled to leave airtime "
+			             "for video; disconnect first, then 'wivrnctl take join', for a full-speed one"
+			          << std::endl;
+
+		// There is no progress signal to relay: the transfer is one
+		// synchronous call and the headset reports progress only to the
+		// server's stall timer. Say how big it is, so the wait is expected.
+		std::cout << "pulling " << name << " (" << format_size(entry->size) << ")" << std::endl;
+		try
+		{
+			pull_one(bus, name, bundle.string(), streaming);
+			landed();
+		}
+		catch (const std::exception & e)
+		{
+			result.notes.push_back(name + " could not be transferred from the headset: " + e.what());
+			std::cerr << "not joined: " << name << ": " << e.what() << std::endl;
+			complete = false;
+		}
+	}
+
+	// A source that was asked for and produced no files at all is a different
+	// failure from one whose transfer broke, and the manifest has to be able
+	// to tell them apart. It also leaves the join unfinished rather than
+	// finished-with-nothing: a file the headset has not renamed out of
+	// ".partial" yet is indistinguishable from one it never wrote, and
+	// declaring the bundle done is the one of the two answers that cannot be
+	// taken back.
+	if (association.cameras and not any_camera_file)
+	{
+		result.notes.push_back("device take " + association.device_take_id +
+		                       " has no camera files on the headset; the cameras never recorded");
+		complete = false;
+	}
+	if (association.mic and not any_mic_file)
+	{
+		result.notes.push_back("device take " + association.device_take_id +
+		                       " has no microphone track on the headset; the microphone never recorded");
+		complete = false;
+	}
+	return complete;
+}
+
+// Joins a bundle's device half into it: the transfer, then -- and only then --
+// the manifest. Returns false when the bundle is worth joining again.
+bool join_device_take(const sd_bus_ptr & bus,
+                      const std::filesystem::path & bundle,
+                      wivrn::take_device_association association,
+                      bool pull)
+{
+	wivrn::take_join_result result;
+	result.device_take_id = association.device_take_id;
+	bool complete = true;
+
+	if (association.device_take_id.empty())
+	{
+		// Nothing was ever recorded to join. The note is the durable half of
+		// the warning `take start` already shouted, and it is why the
+		// manifest is still rewritten in this case.
+		result.notes.push_back("the device-side take (" + requested_sources(association) +
+		                       ") was requested but never started: " + association.detail);
+	}
+	else if (not pull)
+	{
+		std::cout << "not transferring device take " << association.device_take_id
+		          << "; join it later with 'wivrnctl take join " << bundle.string() << "'" << std::endl;
+		return false;
+	}
+	else if (const auto files = wivrn::take_device_file_names(association.device_take_id))
+	{
+		complete = transfer_device_take(bus, bundle, association, *files, result);
+	}
+	else
+	{
+		result.notes.push_back("device take " + association.device_take_id +
+		                       " has an id no file name can be derived from; nothing was joined");
+		complete = false;
+	}
+
+	// What the manifest may claim is read off what landed, never off what was
+	// asked for.
+	wivrn::take_join_sources(result);
+
+	// The last write, and the one that makes the claim.
+	const bool rewritten = rewrite_manifest(bundle, result);
+
+	association.joined = complete and rewritten;
+	if (not write_association(bundle, association))
+		std::cerr << "cannot update " << association_path(bundle).string() << std::endl;
+
+	if (rewritten and not result.joined.empty())
+		std::cout << "joined into the bundle: " << result.joined.size() << " file"
+		          << (result.joined.size() == 1 ? "" : "s")
+		          << ", sources.cameras=" << (result.cameras ? "true" : "false")
+		          << " sources.mic=" << (result.mic ? "true" : "false") << std::endl;
+
+	// A take that was asked to film the room and did not is worth saying
+	// again, at the end, where somebody who walked away will see it.
+	const bool lost_cameras = association.cameras and not result.cameras;
+	const bool lost_mic = association.mic and not result.mic;
+	if (lost_cameras or lost_mic)
+	{
+		std::vector<std::string> lines{
+		        std::string("WARNING: this bundle does not have everything it was asked for."),
+		        "",
+		        "  requested: " + requested_sources(association),
+		        "  in bundle: cameras=" + std::string(result.cameras ? "yes" : "no") +
+		                " mic=" + (result.mic ? "yes" : "no"),
+		        "",
+		        "manifest.json's notes say why. The host half is intact: the",
+		        "bundle is a valid take, without the sources listed above."};
+		if (not association.joined)
+			lines.push_back("Run 'wivrnctl take join " + bundle.string() + "' to try the transfer again.");
+		warn_loudly(lines);
+	}
+
+	return association.joined;
+}
+
+void take_start(const std::string & output,
+                uint32_t overlay_hz,
+                const std::string & encoder,
+                device_take_options device)
+{
+	// A size the headset could not read is refused before anything starts
+	// recording, not after the host half is already running.
+	parse_camera_size(device);
+	const bool want_device = not device.empty();
+
+	auto bus = get_user_bus();
+	auto response = take_command(bus, "start", output, overlay_hz, encoder);
+	print_take_report(response, false);
+
+	if (not want_device)
+		return;
+
+	if (response.path.empty())
+	{
+		std::cerr << "the host take reported no bundle, so no device-side take was started" << std::endl;
+		return;
+	}
+
+	// A start that found a take already running answers with that take's
+	// report rather than a new bundle. Its device half is already associated,
+	// and replacing the marker would strand the take that is actually
+	// recording.
+	if (const auto existing = read_association(response.path); existing and not existing->joined)
+	{
+		std::cerr << "this bundle already has device take " << existing->device_take_id
+		          << " associated with it; not starting another" << std::endl;
+		return;
+	}
+
+	wivrn::take_device_association association{
+	        .cameras = device.cameras,
+	        .mic = device.mic,
+	        .camera_width = device.camera_width,
+	        .camera_height = device.camera_height,
+	};
+
+	try
+	{
+		const auto device_response = device_take_command(bus, "start", device);
+		association.device_take_id = device_response.output;
+		association.state = device_response.state;
+		association.detail = device_response.detail;
+		if (association.device_take_id.empty())
+		{
+			association.state = "refused";
+			association.detail = "the headset started a take but did not name it, so its files could not be found again";
+		}
+	}
+	catch (const std::exception & e)
+	{
+		association.state = "refused";
+		association.detail = device_take_refusal(e) + " (" + e.what() + ")";
+	}
+
+	// Before anything else: the bundle has to know what it is waiting for
+	// even if this process dies on the next line.
+	if (not write_association(response.path, association))
+		std::cerr << "cannot write " << association_path(response.path).string()
+		          << "; 'take stop' will not know to join device take '" << association.device_take_id
+		          << "', which will have to be stopped with 'take-device stop' and pulled by hand"
+		          << std::endl;
+
+	if (association.device_take_id.empty())
+	{
+		warn_device_half_did_not_start(association);
+		return;
+	}
+
+	std::cout << "device take: " << association.state << " (" << association.device_take_id << ")" << std::endl;
+	if (not association.detail.empty())
+		std::cout << association.detail << std::endl;
+	if (association.state == "requesting_consent")
+		std::cout << "grant the camera permission in the headset; the host half is already recording" << std::endl;
+}
+
+void take_stop(bool pull)
+{
+	auto bus = get_user_bus();
+
+	// Where the bundle is, and what belongs to it, asked before anything is
+	// stopped: the association is written inside the bundle, and the device
+	// half has to stop first.
+	std::optional<wivrn::take_device_association> association;
+	std::filesystem::path bundle;
+	try
+	{
+		const auto before = take_command(bus, "status", "", 0, "");
+		if (not before.path.empty())
+		{
+			bundle = before.path;
+			association = read_association(bundle);
+		}
+	}
+	catch (const std::exception & e)
+	{
+		std::cerr << "cannot read the current take: " << e.what() << std::endl;
+	}
+
+	// 1. The device half first. Its camera muxers finalize on the headset and
+	//    take longer than the host's encoders, and stopping it last would
+	//    leave the join waiting on a file that is still being written.
+	if (association and not association->joined and not association->device_take_id.empty())
+	{
+		try
+		{
+			auto device_response = wait_for_device_take(bus, device_take_command(bus, "stop", {}));
+			std::cout << "device take: " << device_response.state << std::endl;
+			if (not device_response.detail.empty())
+				std::cout << device_response.detail << std::endl;
+			if (device_response.state == "stopping")
+				std::cerr << "the device-side take is still finalizing; its files may not be joinable yet" << std::endl;
+		}
+		catch (const std::exception & e)
+		{
+			std::cerr << "the device-side take could not be stopped: " << e.what() << std::endl;
+		}
+	}
+
+	// 2. The host half. Stopping is asynchronous: the encoders are still
+	//    muxing and the manifest, which is what makes the bundle complete, has
+	//    not been written yet.
+	auto response = take_command(bus, "stop", "", 0, "");
+	{
+		using namespace std::chrono_literals;
+		constexpr auto poll_interval = 200ms;
+		constexpr int poll_attempts = 150; // 30 s: an eye encoder's queue can be that deep
+
+		for (int i = 0; i < poll_attempts and response.state == "stopping"; ++i)
+		{
+			std::this_thread::sleep_for(poll_interval);
+			response = take_command(bus, "status", "", 0, "");
+		}
+
+		if (response.state == "stopping")
+			std::cerr << "the take is still finalizing; run 'wivrnctl take status' for the final bundle" << std::endl;
+	}
+	print_take_report(response, true);
+
+	if (not association)
+		return;
+	if (association->joined)
+		return;
+	if (not response.path.empty())
+		bundle = response.path;
+	if (bundle.empty())
+	{
+		std::cerr << "the take reported no bundle, so the device half could not be joined" << std::endl;
+		return;
+	}
+
+	// 3. The join. Everything above this line has already produced a valid
+	//    host-only bundle; nothing below it can take that away.
+	join_device_take(bus, bundle, *association, pull);
+}
+
+void take_status()
+{
+	auto bus = get_user_bus();
+	const auto response = take_command(bus, "status", "", 0, "");
+
+	std::optional<wivrn::take_device_association> association;
+	if (not response.path.empty())
+		association = read_association(response.path);
+
+	// The first line, before anything else, when this take is not the take
+	// that was asked for.
+	if (association)
+	{
+		if (association->device_take_id.empty())
+			std::cout << "DEGRADED: host-only -- " << requested_sources(*association)
+			          << " were requested and the device-side take never started" << std::endl;
+		else if (not association->joined)
+			std::cout << "INCOMPLETE: device take " << association->device_take_id
+			          << " belongs to this bundle and is not joined into it yet" << std::endl;
+	}
+
+	print_take_report(response, true);
+
+	if (not association)
+		return;
+
+	std::cout << std::endl
+	          << "device half:" << std::endl;
+	std::cout << "  requested: " << requested_sources(*association);
+	if (association->camera_width)
+		std::cout << " at " << association->camera_width << "x" << association->camera_height;
+	std::cout << std::endl;
+	if (association->device_take_id.empty())
+		std::cout << "  take:      none" << std::endl;
+	else
+		std::cout << "  take:      " << association->device_take_id
+		          << (association->joined ? " (joined)" : " (not joined)") << std::endl;
+	if (not association->state.empty())
+		std::cout << "  at start:  " << association->state << std::endl;
+	if (not association->detail.empty())
+		std::cout << "  detail:    " << association->detail << std::endl;
+
+	if (association->device_take_id.empty())
+		return;
+
+	// What the headset says right now, which is a different question from
+	// what it said when the take was started.
+	try
+	{
+		const auto live = device_take_command(bus, "status", {});
+		std::cout << "  headset:   " << live.state;
+		if (not live.detail.empty())
+			std::cout << " -- " << live.detail;
+		std::cout << std::endl;
+	}
+	catch (const std::exception & e)
+	{
+		std::cout << "  headset:   unreachable (" << e.what() << ")" << std::endl;
+	}
+}
+
+void take_join(std::string bundle_path)
+{
+	auto bus = get_user_bus();
+
+	if (bundle_path.empty())
+	{
+		const auto response = take_command(bus, "status", "", 0, "");
+		bundle_path = response.path;
+		if (bundle_path.empty())
+			throw std::runtime_error("no take is known; name the bundle directory to join");
+	}
+
+	const std::filesystem::path bundle(bundle_path);
+	if (not std::filesystem::is_directory(bundle))
+		throw std::runtime_error(bundle.string() + " is not a directory");
+
+	const auto association = read_association(bundle);
+	if (not association)
+		throw std::runtime_error(association_path(bundle).string() +
+		                         " is missing or unreadable: this bundle has no device half to join");
+
+	if (association->joined)
+	{
+		std::cout << "device take " << association->device_take_id << " is already joined into this bundle" << std::endl;
+		return;
+	}
+
+	join_device_take(bus, bundle, *association, true);
 }
 
 int main(int argc, char ** argv)
@@ -864,19 +1526,33 @@ int main(int argc, char ** argv)
 	std::string take_output;
 	uint32_t take_overlay_hz = 0;
 	std::string take_encoder;
-	auto take_command = app.add_subcommand("take", "Record a .hypxrtake bundle on this host");
+	device_take_options take_device_opts;
+	bool take_no_pull = false;
+	std::string take_join_bundle;
+	auto take_command = app.add_subcommand("take", "Record a .hypxrtake bundle: this host's sources, and the headset's");
 	take_command->require_subcommand(1);
-	auto take_start = take_command->add_subcommand("start", "Start recording overlay, audio and telemetry")
-	                          ->callback([&]() { take("start", take_output, take_overlay_hz, take_encoder); });
-	take_start->add_option("--out,-o", take_output, "Directory to write the bundle in (default: ~/Videos)");
-	take_start->add_option("--overlay-hz", take_overlay_hz, "Overlay capture rate (default: 45)");
-	take_start->add_option("--encoder", take_encoder, "Overlay encoder: ffv1 (default), png or utvideo");
-	take_command->add_subcommand("stop", "Stop the take and finish its bundle")
-	        ->callback([&]() { take("stop", "", 0, ""); });
-	take_command->add_subcommand("status", "Show what the current or last take did")
-	        ->callback([&]() { take("status", "", 0, ""); });
+	auto take_start_command = take_command->add_subcommand("start", "Start recording overlay, audio, telemetry -- and, with --cameras/--mic, the headset's own sources")
+	                                  ->callback([&]() { take_start(take_output, take_overlay_hz, take_encoder, take_device_opts); });
+	take_start_command->add_option("--out,-o", take_output, "Directory to write the bundle in (default: ~/Videos)");
+	take_start_command->add_option("--overlay-hz", take_overlay_hz, "Overlay capture rate (default: 45)");
+	take_start_command->add_option("--encoder", take_encoder, "Overlay encoder: ffv1 (default), png or utvideo");
+	take_start_command->add_flag("--cameras", take_device_opts.cameras,
+	                             "Also record the headset's passthrough cameras into this bundle (needs the headset camera permission)");
+	take_start_command->add_flag("--mic", take_device_opts.mic,
+	                             "Also record the headset's raw microphone into this bundle");
+	take_start_command->add_option("--camera-size", take_device_opts.camera_size,
+	                               "Requested camera size as WxH, for example 1280x960. The headset picks the closest size the OS offers that does not exceed it (default: the headset's own conservative default)");
+	auto take_stop_command = take_command->add_subcommand("stop", "Stop both halves, transfer the headset's into the bundle, and finish it")
+	                                 ->callback([&]() { take_stop(not take_no_pull); });
+	take_stop_command->add_flag("--no-pull", take_no_pull,
+	                            "Stop both halves but leave the headset's files on the headset; join them later with 'take join'");
+	take_command->add_subcommand("status", "Show what the current or last take did, on both halves")
+	        ->callback([&]() { take_status(); });
+	auto take_join_command = take_command->add_subcommand("join", "Transfer an associated device-side take into its bundle and finish the manifest")
+	                                 ->callback([&]() { take_join(take_join_bundle); });
+	take_join_command->add_option("[BUNDLE]", take_join_bundle, "Bundle directory to join into (default: the current or last take's)");
 
-	auto take_device_command = app.add_subcommand("take-device", "Record the headset's own sources: passthrough cameras and raw microphone");
+	auto take_device_command = app.add_subcommand("take-device", "Low-level: drive the headset's own take (cameras, microphone) by itself. 'take start --cameras --mic' is the one that makes a bundle");
 	take_device_command->require_subcommand(1);
 
 	device_take_options device_opts;

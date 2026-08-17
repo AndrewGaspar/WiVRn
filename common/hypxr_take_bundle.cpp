@@ -691,12 +691,18 @@ std::optional<std::string> take_manifest_joined(std::string_view manifest_json, 
 	const bool camera_flag = result.cameras or manifest_json.substr(cameras.begin, cameras.end - cameras.begin) == "true";
 	const bool mic_flag = result.mic or manifest_json.substr(mic.begin, mic.end - mic.begin) == "true";
 
+	// A join may be run again -- that is how an interrupted one is finished --
+	// so a note the manifest already carries is not added a second time.
+	const auto existing_notes = manifest_json.substr(notes.begin, notes.end - notes.begin);
 	std::string added;
 	for (const auto & note: take_join_notes(result))
 	{
+		const auto entry = std::format("\"{}\"", json_escape(note));
+		if (existing_notes.find(entry) != std::string_view::npos)
+			continue;
 		if (not added.empty())
 			added += ',';
-		added += std::format("\"{}\"", json_escape(note));
+		added += entry;
 	}
 	// An empty array has nothing to separate the first entry from.
 	const bool empty_notes = skip_ws(manifest_json, notes.begin + 1) == notes.end - 1;
