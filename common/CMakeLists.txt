@@ -97,4 +97,14 @@ if (WIVRN_BUILD_TEST)
         ${CMAKE_CURRENT_SOURCE_DIR}/../client/hypxr_recorder_transfer.cpp)
     target_include_directories(recorder-transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     target_link_libraries(recorder-transfer PRIVATE wivrn-common spdlog::spdlog)
+
+
+    # Every one of these tests is written with assert(). A release-flavoured
+    # build defines NDEBUG, which compiles the assertions away and leaves four
+    # programs that print "passed" without having checked anything -- which is
+    # exactly what they did until this line was added. Keep assertions on
+    # whatever the build type is.
+    foreach(target recorder-packets recorder-names recorder-transfer)
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endforeach()
 endif()
