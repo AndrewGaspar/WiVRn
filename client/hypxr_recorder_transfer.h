@@ -79,6 +79,11 @@ private:
 
 	void send_end(uint64_t request_id, wivrn::recorder_result result, std::string detail, uint64_t size = 0);
 
+	// A transfer is over the moment its last packet leaves, not when the worker
+	// gets back around to saying so. Does nothing for a request that is not the
+	// running one.
+	void mark_pull_finished(uint64_t request_id);
+
 	// Only started when a request needs it
 	void ensure_worker();
 

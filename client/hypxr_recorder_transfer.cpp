@@ -187,8 +187,18 @@ void hypxr_recorder_transfer::cancel(uint64_t request_id)
 	cv.notify_all();
 }
 
+void hypxr_recorder_transfer::mark_pull_finished(uint64_t request_id)
+{
+	std::lock_guard lock(mutex);
+	if (active_pull != request_id)
+		return;
+	active_pull = 0;
+	completed_pull = request_id;
+}
+
 void hypxr_recorder_transfer::send_end(uint64_t request_id, recorder_result result, std::string detail, uint64_t size)
 {
+	mark_pull_finished(request_id);
 	send(from_headset::recorder_transfer_end{
 	        .request_id = request_id,
 	        .result = result,
@@ -467,6 +477,7 @@ void hypxr_recorder_transfer::serve_pull(const pull_job & job)
 			}
 		}
 
+		mark_pull_finished(job.request_id);
 		send(from_headset::recorder_transfer_end{
 		        .request_id = job.request_id,
 		        .result = recorder_result::ok,
