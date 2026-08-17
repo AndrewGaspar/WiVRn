@@ -141,13 +141,103 @@ bulk transfer during an active session is airtime the video stream needed.
   back.
 - When video is going out, a pull is refused with `headset is streaming; pull
   after the session goes idle, or pass --while-streaming to trickle`.
-- With `--while-streaming`, the transfer is throttled to 16 KiB every 40 ms,
-  about 400 kB/s, and the headset yields between chunks.
+- With `--while-streaming`, the transfer is a scavenger: it starts at 16 KiB
+  every 40 ms, about 400 kB/s, and takes more only while the radio proves it
+  can spare it.
 
 The decision is made in the WiVRn driver process, which is the side that knows:
 the encoders stamp a timestamp every time a frame starts going out, and video
 counts as active for one second after the last frame. A session that starts or
 ends in the middle of a transfer re-paces it in place, without restarting it.
+
+#### The scavenger
+
+A fixed trickle has to be chosen for the worst link the session might be on.
+That is the right rate roughly never: on a quiet radio it leaves most of the
+link unused and a ten-minute capture takes an hour to arrive, and on a bad one
+even 400 kB/s is a rate someone chose rather than measured.
+
+So the transfer measures instead. It has no claim on the airtime, so it does
+not watch throughput and ask for a share; it watches how deep the queue in
+front of it has become and gets out of the way before the video stream
+notices. This is LEDBAT (RFC 6817), the algorithm BitTorrent uses to move
+bulk data without anyone noticing, adapted to a control loop that runs once a
+second and steers a chunk size rather than a congestion window.
+
+Once per second, while a `--while-streaming` transfer is running, the driver
+asks the kernel for `TCP_INFO` on the control connection -- the same
+connection the chunks ride on, so its round trip is the round trip they are
+queuing behind -- and reads `tcpi_rtt` and `tcpi_rttvar`. Nothing is added to
+the wire for this: no probe packet, no new field, no protocol version change.
+
+- **Base delay** is the smallest round trip seen in the last 60 seconds, kept
+  as six 10-second minima so that "recently" expires. Expiry is not an
+  optimization: a route change that genuinely raises the floor would otherwise
+  look like permanent congestion and pin the transfer at its own floor for the
+  rest of the session.
+- **Queuing delay** is the current round trip minus that base.
+- Under the **40 ms target**, the budget ramps additively, by up to 256 KiB/s
+  per second, scaled down as the queue approaches the target. Wi-Fi carrying a
+  video stream already runs a few tens of milliseconds deep; a target much
+  below that would keep the transfer at its floor forever.
+- Over the target, the budget is cut in proportion to the overshoot: one
+  second at twice the target costs half the budget, which is also the most a
+  single second can cost.
+- The budget is clamped to **[400 kB/s, 4 MB/s]**. The floor is the sip that
+  shipped before the controller and is the one rate measured against a real
+  session, so nothing may starve below it. The ceiling exists because a
+  scavenger that ramps without one eventually finds the limit by causing the
+  harm it exists to avoid.
+
+Two asymmetries are deliberate. The ramp only believes the link is quiet when
+the *minimum of the last four samples* says so, while the backoff acts on the
+*newest* sample: yield fast, take back slowly. And overshoot smaller than the
+kernel's own `tcpi_rttvar` (capped at 20 ms) is not acted on, so a link that
+naturally swings by tens of milliseconds does not read its own jitter as
+congestion.
+
+The budget is turned back into the only thing the headset understands, a
+`{chunk_size, chunk_interval_ms}` pair, by keeping the 40 ms interval and
+moving the chunk: 16 KiB at the floor, 163 KiB at the ceiling, both inside the
+[4 KiB, 1 MiB] range the headset clamps to. The interval only moves
+for a budget that 40 ms cannot express. Since the interval is a gap *between*
+chunks and the chunk itself also takes time on the wire, the rate that happens
+is at or under the budget, never over it.
+
+Re-pacing uses the mechanism that was already there: the same `recorder_pull`
+packet with the same `request_id`, which the headset applies in place, at the
+same one-change-per-second limit. When a session starts mid-transfer the
+budget drops to the floor immediately and the controller starts over, having
+forgotten what the link looked like before there was video on it; the base
+delay it learned about the path survives. When the session stops, the transfer
+goes back to full rate as before.
+
+**Fallback.** If `getsockopt(TCP_INFO)` cannot answer -- a transport that is
+not TCP, a kernel that does not fill in the fields -- there is no delay signal
+and therefore no scavenging. The transfer keeps the fixed 400 kB/s sip for the
+rest of its life, which is exactly the behaviour that shipped before, and logs
+one line saying so.
+
+**What it logs.** Budget changes, at most one line every five seconds:
+
+```
+Recorder transfer 3: base 12.4 ms, queuing 3.1 ms, budget 1680 kB/s (68608 bytes every 40 ms)
+Recorder transfer 3: no TCP_INFO on the control connection, holding the transfer at 400 kB/s
+```
+
+The headset answers each re-pace with its own line, which is what proves the
+change was applied rather than merely sent:
+
+```
+recorder transfer 3 re-paced to 68608 bytes every 40 ms
+```
+
+The unit tests in `server/driver/test/test_hypxr_transfer_pacer.cpp` cover the
+controller itself: the ramp under a flat round trip, the multiplicative
+backoff under an inflated one, base-delay expiry after a route change, the
+jitter deadband, the floor and ceiling clamps, and the budget-to-chunk
+derivation across the whole budget range. The controller takes its clock as an
+argument, so none of it waits.
 
 ### Security
 
@@ -193,6 +283,12 @@ version hash changed:
 A client and a server from different sides of this change refuse each other at
 the handshake with an incompatible-version error. Deploy the APK and the host
 server as a pair.
+
+The scavenger did not change that hash, and it is not allowed to: it only
+chooses different values for fields `recorder_pull` already carries. A server
+with the controller and a client without it interoperate, because there is no
+"without it" on the client -- the headset was always told its pacing by the
+server.
 
 ## ADB fallback controls
 
@@ -310,9 +406,11 @@ unless the recorded geometry demonstrates that.
 
 - AVC video only; audio is deliberately disabled.
 - A recording stays on the headset until it is explicitly pulled.
-- `pull` prints no progress while it runs. The size and the pacing are printed
-  before the transfer starts, so the duration is predictable, but a long
-  trickle is silent until it finishes.
+- `pull` prints no progress while it runs. The size is printed before the
+  transfer starts, but a long transfer is silent until it finishes, and a
+  `--while-streaming` transfer no longer has a predictable duration: its rate
+  is whatever the link turned out to be able to spare. The server log is the
+  place to watch it.
 - The host verifies the digest in the main loop, which blocks it for the time
   it takes to hash the file (well under a second per gigabyte). The driver
   process, which carries video, is not involved.
@@ -337,7 +435,7 @@ deploying a matched APK and host server, and record the Horizon OS version.
 | 5 | `recorder stop` | Prints `idle` and an `output:` path ending in `.mp4`, never `.partial` |
 | 6 | `wivrnctl recorder pull --latest` while idle | Video and `.json` sidecar land in `~/Videos`, printed digest matches `sha256sum`, no `.part` file left, the file plays |
 | 7 | Start an OpenXR app so video streams, then `wivrnctl recorder pull --latest --out /tmp/pulltest` | Refused with the streaming message; `/tmp/pulltest` has no partial file |
-| 8 | Repeat step 7 with `--while-streaming` | Transfer completes at roughly 400 kB/s; wearer sees no judder; HypXRland monitors keep updating; digest matches |
+| 8 | Repeat step 7 with `--while-streaming` | Transfer completes; wearer sees no judder; HypXRland monitors keep updating; digest matches |
 | 9 | Start a full-rate pull while idle, then launch an OpenXR app mid-transfer | Server log shows `re-paced`, the transfer continues without restarting, digest matches |
 | 10 | Disconnect the headset mid-transfer | `wivrnctl` fails with a disconnect error, a nonzero `.<name>.part` remains, and the recorder is not wedged: `recorder status` still answers |
 | 11 | Reconnect and pull the same recording again | Server log shows a nonzero start offset, the transfer resumes, digest matches, file plays |
@@ -347,6 +445,35 @@ deploying a matched APK and host server, and record the Horizon OS version.
 For steps 8 and 9, watch the same HypXRland stereo invariants the consent-focus
 row above requires: a throttled transfer must not change per-eye sub-image
 submission or stall monitor damage.
+
+### Attended validation: the scavenger
+
+Nothing here is established by a host build either. The unit tests prove the
+controller does what it was told; only a real radio proves it was told the
+right thing. Run this donned, during a real session, with a capture of at
+least a few hundred megabytes so the transfer lasts long enough to watch.
+
+Watch the server log while it runs:
+
+```sh
+journalctl --user -fu wivrn -o cat | grep -i 'recorder transfer'
+```
+
+| # | Step | Pass evidence |
+|---|---|---|
+| S1 | Start an OpenXR app, sit still in a quiet room, `wivrnctl recorder pull --latest --while-streaming` | First budget line appears within a few seconds; `base` settles to a plausible Wi-Fi round trip (single-digit to low tens of ms) and stays there; `queuing` near zero |
+| S2 | Keep watching for a minute | Budget lines climb from 400 kB/s toward 4 MB/s, never above it, and no line is closer than five seconds to the one before it; the headset logs a matching `re-paced to N bytes every 40 ms` for each |
+| S3 | While it is climbing, make the stream work: turn your head fast, fill both eyes with motion, or run something that spikes the bitrate | Budget falls, by up to half per line, within a second or two of the queuing delay rising; `queuing` in the log is visibly above 40 ms when it does |
+| S4 | Throughout S1-S3, attend to the image, not the log | No judder, no dropped frames, no monitor that stops updating. This is the acceptance criterion; the numbers only explain it |
+| S5 | Walk the headset away from the access point until the link is genuinely poor | Budget goes to 400 kB/s and stays there. It must not go below: `budget 400 kB/s` is the floor, and a smaller number is a bug |
+| S6 | Return, wait for the transfer to finish | `pull` reports a matching digest; the file plays |
+| S7 | Start a full-rate pull while idle, then launch an OpenXR app mid-transfer | `re-paced: throttled, session started streaming` appears, followed by budget lines starting from 400 kB/s -- not from whatever the idle transfer was doing |
+| S8 | Quit the app mid-transfer | `re-paced: full rate, streaming stopped`, and no further budget lines until video comes back |
+
+If `no TCP_INFO on the control connection` appears instead of budget lines, the
+scavenger is not running and everything above degrades to the old fixed sip.
+That line is a report, not a failure of the transfer: the transfer still
+completes, at 400 kB/s.
 
 ## Integration and machine handoff (2026-08-14)
 
