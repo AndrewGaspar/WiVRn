@@ -32,9 +32,10 @@ final class HypxrCaptureRequest
 	//            it can be anything but an upscale.
 	//   fps      72 is the lowest Quest 3 display rate; a capture faster than
 	//            the display cannot show anything the wearer saw.
-	//   bitrate  40 Mbit/s is what Meta's own 3D capture guidance uses for a
-	//            3840x1920 recording, and it is already a large share of the
-	//            headset's write bandwidth.
+	//   bitrate  40 Mbit/s is what the community 3D-capture guides set the
+	//            headset's own capture bitrate to for 3840x1920 -- eight times
+	//            Meta's documented 5 Mbit/s default -- and it is already a
+	//            large share of the headset's write bandwidth.
 	//
 	// A build-time default is deliberately not clamped: it is a decision made
 	// by whoever built the APK, not an untrusted value off the wire.

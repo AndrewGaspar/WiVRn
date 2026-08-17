@@ -19,7 +19,10 @@ Build the customized client with the probe explicitly enabled:
 The guarded defaults are 1920 pixels wide (aspect-preserving), 30 fps, and
 8 Mbit/s. They deliberately avoid asking the Quest to encode its full
 4128x2208 system-capture surface at 60 fps while WiVRn is also decoding and
-compositing. Development overrides are available for characterization:
+compositing. These build flags remain the *default* for every recording; a
+host can override them per recording with `wivrnctl recorder start --width
+--fps --bitrate`, described under *Filming mode & capture tuning*. Development
+overrides are available for characterization:
 
 ```sh
 ./gradlew assembleReleaseDebuggable -Phypxr_recorder_probe=ON \
@@ -188,7 +191,8 @@ version hash changed:
 | Tree | `wivrn::protocol_version` |
 |---|---|
 | Recorder control only (`1f4b5eda`) | `0x9c52e80c7d1e13a6` |
-| With list and pull | `0x593b34ecc1a02b60` |
+| With list and pull (`25cc11af`) | `0x593b34ecc1a02b60` |
+| With capture settings on `recorder start` | `0x3b611d6105609e5c` |
 
 A client and a server from different sides of this change refuse each other at
 the handshake with an incompatible-version error. Deploy the APK and the host
@@ -260,13 +264,222 @@ adb pull /sdcard/Android/data/org.meumeu.wivrn.local/files/Movies/HypXRRecorder/
 The sidecar reports source and capture dimensions/density, AVC, requested
 cadence/bit rate, encoded sample count, measured cadence, first/last-frame and
 maximum-gap timing, virtual-display pause/resume counts, watchdog state,
-elapsed time, and stop/error reason. An eight-second encoded-frame progress
+elapsed time, and stop/error reason. It also reports the display mode and the
+window metrics separately from the display metrics, the virtual display that
+was created, and what the host asked for next to what it got; those fields are
+described under *Filming mode & capture tuning*. An eight-second encoded-frame progress
 watchdog finalizes the recording instead of leaving a silently wedged capture.
 This watchdog proves only that MediaCodec is producing samples. It cannot
 detect stale source pixels or packed-SBS escaping HypXRland's per-eye path; the
 host invariants below remain mandatory.
 The implementation keeps the `.partial` name until the muxer stops cleanly and
 then renames it to `.mp4`.
+
+## Filming mode & capture tuning
+
+The recorder was written against the surface the system happened to hand it:
+a 500x800 portrait view, passthrough included, which is Meta's default capture
+view. That is not a filming format. Meta's capture stack can be told to hand
+out something else -- up to a 3840x1920 side-by-side stereo surface -- through
+debug system properties, and the whole question this section exists to settle
+is whether those properties reach the MediaProjection path this recorder uses
+or only Meta's own built-in recorder.
+
+Nothing below has been run against a headset. The three parts exist so that
+one attended session can answer it.
+
+### The three parts
+
+**1. Arming, host-side: `tools/hypxrrecorder-filming-mode`.** Meta's capture
+geometry lives in `debug.oculus.*` system properties. They can only be written
+from the ADB shell UID, a reboot clears them, and they are read when a capture
+starts -- so they are armed before `wivrnctl recorder start`, not after. The
+script never writes anything outside `debug.oculus.*`, and it reads every
+property back and echoes it, because a property that silently did not take
+would otherwise look exactly like a property the capture path ignored.
+
+```sh
+tools/hypxrrecorder-filming-mode show     # what is armed right now
+tools/hypxrrecorder-filming-mode stereo   # both eyes, 3840x1920 side by side
+tools/hypxrrecorder-filming-mode hd       # one eye, 1920x1920
+tools/hypxrrecorder-filming-mode off      # back to the platform defaults
+```
+
+Every preset writes all six properties, so an armed state never depends on
+what a previous run left behind:
+
+| Property | Documented default | `hd` | `stereo` |
+|---|---|---|---|
+| `debug.oculus.screenCaptureEye` | not in Meta's table; community-reported as 0 left, 1 right, 2 both | `0` | `2` |
+| `debug.oculus.capture.width` | `1024` | `1920` | `3840` |
+| `debug.oculus.capture.height` | `1024` | `1920` | `1920` |
+| `debug.oculus.capture.fps` | not in Meta's table; community-reported | cleared | cleared |
+| `debug.oculus.capture.bitrate` | `5000000` | cleared | cleared |
+| `debug.oculus.fullRateCapture` | `0` | `0` | `0` |
+
+The defaults come from Meta's *Configure Android System Properties on Meta
+Quest*, which also states that property changes do not persist over reboots.
+It documents no way to unset a property, and Android's property service has
+none: "off" therefore writes the empty string, which is what makes a reader
+fall back to its built-in default, and is what a reboot achieves. The script
+verifies each property reads back empty afterwards and fails loudly if it does
+not.
+
+`hd` is 1920x1920 because a Quest 3 eye view is close to square -- the per-eye
+panel is 2064x2208 -- and because 1920x1920 is the same pixel count per eye as
+the stereo preset, so the two presets put a comparable encode load on the XR2
+and a judder difference between them means something.
+
+`--source-fps` and `--source-bitrate` set `capture.fps` and `capture.bitrate`
+instead of clearing them; `--full-rate 1` sets `fullRateCapture`. `--dry-run`
+prints without writing.
+
+**2. Runtime capture settings, over the control channel.** A recording's
+width cap, cadence and bit rate no longer require rebuilding the APK:
+
+```sh
+wivrnctl recorder start --width 3840 --fps 60 --bitrate 24000000
+```
+
+Each option is independent and optional. An option that is not given is not
+sent, and the recorder uses the value this APK was built with -- so plain
+`wivrnctl recorder start` behaves exactly as it did, and the
+`-Phypxr_recorder_max_width` / `-Phypxr_recorder_frame_rate` /
+`-Phypxr_recorder_bit_rate` build flags remain the source of the defaults.
+
+The same settings reach the ADB fallback path, for a session with no host
+connection:
+
+```sh
+adb shell am start -n "$package/$consent_activity" \
+    --ei hypxr-max-width-px 3840 --ei hypxr-fps 60 --ei hypxr-bitrate-bps 24000000
+```
+
+`--width` is a cap on the *capture*, not a demand: the recorder preserves the
+source's aspect ratio and never upscales, so asking for 3840 while the source
+is 500x800 still records 500x800.
+
+**3. Capture robustness in the APK.** The virtual display is sized from the
+source read when the recording starts, not from a value cached at process
+start, because arming changes the source between recordings. It preserves the
+source aspect ratio -- `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` letterboxes into a
+display whose shape does not match, which costs pixels and lies about the
+framing -- never upscales, and asks the encoder for its size limits and
+alignment instead of assuming two-pixel alignment and unlimited size. If the
+encoder refuses a size outright, capture area is given up rather than the
+recording.
+
+### Guarded bounds, and why they are what they are
+
+A value sent from the host is clamped by the headset. The bounds are a judder
+budget rather than a codec limit: while this capture is encoding, the same XR2
+is decoding the WiVRn video stream and compositing it for the wearer, and the
+wearer feels every millisecond the encoder takes.
+
+| Setting | Bounds | Why |
+|---|---|---|
+| `--width` | 256 .. 3840 px | 3840 is the widest surface Meta's capture properties can produce (3840x1920 stereo); anything above it can only be an upscale |
+| `--fps` | 1 .. 72 | 72 Hz is the lowest Quest 3 display rate; a capture faster than the display cannot show anything the wearer saw |
+| `--bitrate` | 100 kbit/s .. 40 Mbit/s | 40 Mbit/s is what the community 3D-capture guides set `debug.oculus.capture.bitrate` to for 3840x1920, eight times Meta's documented 5 Mbit/s default, and already a large share of the headset's write bandwidth |
+
+A clamp is not an error. The request is carried to the headset intact, clamped
+there, logged to `logcat -s HypxrRecorder`, and recorded in the sidecar as
+`requested_*` next to `effective_*`. A build-time default is deliberately not
+clamped: it is a decision made by whoever built the APK, not an untrusted
+value off the wire.
+
+### What the sidecar now records
+
+The `.json` next to a recording is the only forensic record of what the
+headset did, so it reports every geometry the recorder could see rather than
+only the one it used:
+
+| Field | Meaning |
+|---|---|
+| `source_width`, `source_height`, `source_aspect` | the display's real metrics, read when this recording started |
+| `density_dpi` | the density handed to the virtual display |
+| `display_mode_width`, `display_mode_height`, `display_refresh_rate_hz` | the display's own mode, which need not agree with the metrics |
+| `window_metrics_width`, `window_metrics_height` | what the window manager reports, which need not agree with either |
+| `width`, `height`, `capture_aspect` | the encoder format |
+| `virtual_display_width`, `virtual_display_height` | the virtual display actually created |
+| `capture_tuning.source` | `control-channel` or `build-default` |
+| `capture_tuning.requested_*` / `effective_*` | what the host asked for, and what happened |
+| `capture_tuning.clamps` | one line per value that was not honoured |
+| `geometry_notes` | why the geometry is what it is, when something moved it |
+
+The three geometries are separate on purpose. Nobody has established which API
+the reshaped surface reaches, and a run where they disagree is the evidence
+that settles it.
+
+### ATTENDED CHARACTERIZATION CHECKLIST
+
+Run this donned, with a second person able to read host output, after
+deploying the matched APK and host server pair (the protocol version changed;
+see *Protocol compatibility*). Record the Horizon OS version. ADB is needed
+only for arming and logs; the recording itself is driven over the control
+channel.
+
+Per run, always the same five steps:
+
+1. **Arm.** `tools/hypxrrecorder-filming-mode <preset>` and read back what it
+   printed. If a property did not take, stop: nothing after this proves
+   anything.
+2. **Record.** `wivrnctl recorder start [options]`, accept the visible Horizon
+   consent prompt, then stay donned for about 20 seconds. Move your head, put
+   a hand through passthrough, and keep at least two HypXRland monitors in
+   view with something animating on one of them. A still capture cannot show
+   judder, stale pixels, or a frozen mirror.
+3. **Stop.** `wivrnctl recorder stop`, and note the reported `.mp4` path.
+4. **Pull.** `wivrnctl recorder pull --latest --out ~/Videos/filming-mode`.
+5. **Read.** The sidecar, and frames:
+
+```sh
+jq '{source_width, source_height, source_aspect, display_mode_width,
+     display_mode_height, window_metrics_width, window_metrics_height,
+     width, height, measured_fps, maximum_sample_gap_ms,
+     capture_tuning, geometry_notes}' <recording>.json
+ffprobe -v error -select_streams v:0 \
+    -show_entries stream=width,height,avg_frame_rate,bit_rate <recording>.mp4
+ffmpeg -i <recording>.mp4 -vf 'select=eq(n\,150)' -vframes 1 frame.png
+```
+
+The runs, and what each outcome proves:
+
+| # | Run | Command | Observation | Conclusion |
+|---|---|---|---|---|
+| 1 | baseline | `filming-mode off`, `recorder start` | `source_*` is 500x800 (or whatever this Horizon build hands out), one eye, passthrough included | The unarmed shape, and the control for every row below. Note it: every later row is read against this. |
+| 2 | hd | `filming-mode hd`, `recorder start` | `source_*` becomes 1920x1920 | MediaProjection's mirrored display **is** reshaped by `capture.width`/`capture.height`. Filming mode works; go to row 4. |
+| 3 | hd | as row 2 | `source_*` unchanged from row 1, and `display_mode_*` and `window_metrics_*` unchanged too | The capture properties do **not** reach the MediaProjection path; they only configure Meta's built-in recorder. Filming mode cannot be had this way -- the remaining options are Meta's own recorder, or a wearer-view render on the HypXRland side. |
+| 3a | hd | as row 2 | `source_*` unchanged, but `display_mode_*` or `window_metrics_*` **did** change | The reshaped surface exists, and the recorder is reading its size from the wrong API. Fix: size the virtual display from whichever of the three moved, then repeat row 2. This is the outcome the three separate geometries in the sidecar exist to catch. |
+| 4 | stereo | `filming-mode stereo`, `recorder start --width 3840` | `source_*` is 3840x1920, `source_aspect` 2.0, and the extracted frame shows two eye views side by side | `screenCaptureEye 2` is honoured on this path: stereo filming is available. `width`/`height` should equal 3840x1920, and `geometry_notes` should be empty. |
+| 5 | stereo | as row 4 | `source_*` is 3840x1920 but the frame shows one eye stretched or duplicated | Geometry is honoured, eye selection is not. Record a 2:1 mono capture, or crop; do not label the file stereo. |
+| 6 | stereo | as row 4 | `source_*` is 3840x1920 but `width`/`height` is smaller, with a `geometry_notes` entry | The encoder refused the full size. The note names the size it accepted; this is a hardware limit, not a filming-mode failure. |
+| 7 | clamps | `filming-mode off`, `recorder start --width 7680 --fps 120 --bitrate 200000000` | `capture_tuning.clamps` lists all three, `effective_*` is 3840/72/40000000, and `logcat -s HypxrRecorder` shows one warning per clamp | The runtime settings path works end to end and the guarded bounds hold. This row needs no arming and no headset motion; it is the cheapest confirmation that the wire change is live. |
+| 8 | cadence | `recorder start --fps 60` after the best row above | `measured_fps` in the sidecar approaches 60 | The cadence request reaches MediaCodec. If it stays near 30 while `effective_fps` is 60, the *source* is the limiter -- retry with `filming-mode <preset> --full-rate 1`. |
+
+**Judder, every run.** This is the observation that decides whether a preset
+is usable, and only the wearer can make it. While recording:
+
+- the wearer reports whether the world judders, and whether HypXRland monitors
+  keep updating;
+- afterwards, `measured_fps` and `maximum_sample_gap_ms` in the sidecar say
+  whether the encoder kept up, and `virtual_display_pauses` says whether the
+  mirror was suspended;
+- the HypXRland stereo invariants listed under the consent-focus row of the
+  truth matrix must hold throughout: two eye quads, each `imageRect` covering
+  exactly one half-width SBS pane, monitor damage still advancing.
+
+A preset that produces a beautiful file and a juddering wearer is a failed
+preset. Say so in the result, with the wearer's words.
+
+**If arming appears to do nothing.** Before concluding row 3, try once more
+with the WiVRn client restarted after arming: whether the capture surface is
+sized when the capture starts or when the application starts is exactly the
+kind of assumption this run exists to settle. Arm, exit the immersive session,
+reconnect, then record.
+
+**Rollback.** `tools/hypxrrecorder-filming-mode off` -- and a headset reboot
+clears the properties anyway. Nothing here persists.
 
 ## Quest 3 truth matrix
 
@@ -317,7 +530,13 @@ unless the recorded geometry demonstrates that.
   it takes to hash the file (well under a second per gigabyte). The driver
   process, which carries video, is not involved.
 - The guarded requested encoder cadence is 30 fps at an aspect-preserving
-  maximum width of 1920 pixels. The sidecar's measured cadence is authoritative.
+  maximum width of 1920 pixels, unless a host asks for something else on the
+  start command, in which case the headset's clamps apply. The sidecar's
+  measured cadence is authoritative either way.
+- Whether Meta's capture properties reshape the surface MediaProjection
+  mirrors is unknown, and no host-side test can establish it. Until the
+  characterization checklist has been run, treat filming mode as an
+  experiment, not a feature.
 - A process or device crash intentionally leaves `.mp4.partial`; it may not be
   playable because MP4 finalization did not complete.
 - Desktop notifications and the clean host-compositor backend remain future
@@ -444,3 +663,29 @@ Two things about this machine's Android toolchain, learned the hard way:
   fine; only `test*UnitTest` is blocked. Run the JVM recorder tests under a JDK
   Gradle 8.13 supports, for example
   `./gradlew -Dorg.gradle.java.home=<jdk21> testReleaseDebuggableUnitTest`.
+  The `.toolchain/jdk` beside `toktx` is a JDK 17 and serves for both. The
+  recorder classes the tests touch are deliberately free of Android types, so
+  they can also be compiled straight against `android.jar` and run with
+  `org.junit.runner.JUnitCore` when Gradle is in the way; the JUnit 4 and
+  Hamcrest jars Gradle already downloaded are enough.
+
+## Capture tuning status (2026-08-16)
+
+Filming mode, the runtime capture settings, and the reshaped-source handling
+are newer than both sections above and are **not deployed**. They were built on
+branch `hypxrrecorder-capture-tuning` for the attended characterization run and
+have never spoken to a headset.
+
+What host-side work does and does not establish here:
+
+- Established: the packets round-trip, the clamps behave, the sidecar renders
+  every field the checklist reads, the server and `wivrnctl` build and the new
+  options parse, and the recorder-enabled APK builds.
+- Not established: whether any `debug.oculus.*` property reaches the
+  MediaProjection path, what the reshaped source looks like, whether the
+  encoder accepts 3840x1920 on this XR2, and what any of it costs the wearer.
+  Every one of those is a row in the characterization checklist.
+
+The protocol version hash changed again (`0x593b34ecc1a02b60` to
+`0x3b611d6105609e5c`), so this APK and this host server must be installed as a
+pair, and neither speaks to the currently deployed counterpart.
