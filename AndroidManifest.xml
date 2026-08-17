@@ -133,7 +133,7 @@
              the immersive XrSession, and this is load-bearing rather than
              tidy. In the first attended run it lived in the recorder's helper
              process: the permission was granted, the cameras opened, every
-             characteristic came back with real values -- and then both cameras
+             characteristic came back with real values, and then both cameras
              were disconnected without ever delivering a frame. Horizon hands
              the passthrough cameras to the app that is presenting, and a
              helper process with a foreground service and no session is not
