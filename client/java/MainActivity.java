@@ -33,7 +33,9 @@ public class MainActivity extends android.app.NativeActivity
 		return directory == null ? "" : directory.getAbsolutePath();
 	}
 
-	public android.os.Bundle hypxrRecorderCommand(int command)
+	// The capture arguments are only read for a start command; zero means the
+	// host asked for nothing and this build's own defaults apply.
+	public android.os.Bundle hypxrRecorderCommand(int command, int maxWidthPx, int fps, int bitRateBps)
 	{
 		String method;
 		switch (command)
@@ -44,7 +46,8 @@ public class MainActivity extends android.app.NativeActivity
 			default: throw new IllegalArgumentException("unknown recorder command " + command);
 		}
 		android.net.Uri uri = android.net.Uri.parse("content://" + getPackageName() + ".hypxrrecorder.control");
-		return getContentResolver().call(uri, method, null, null);
+		android.os.Bundle extras = HypxrCaptureExtras.toBundle(new HypxrCaptureRequest(maxWidthPx, fps, bitRateBps));
+		return getContentResolver().call(uri, method, null, extras);
 	}
 
 	private android.content.BroadcastReceiver BatteryInfoReceiver = null;

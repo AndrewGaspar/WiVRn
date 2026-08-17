@@ -57,7 +57,7 @@ final class HypxrRecorderController
 		return true;
 	}
 
-	static boolean startFromControl(Context context)
+	static boolean startFromControl(Context context, HypxrCaptureRequest capture)
 	{
 		HypxrRecorderStateMachine.State current = STATE.state();
 		if (current != HypxrRecorderStateMachine.State.IDLE)
@@ -68,6 +68,10 @@ final class HypxrRecorderController
 
 		Intent consent = new Intent(context, HypxrRecorderConsentActivity.class)
 			.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+		// The capture settings travel with the consent Intent rather than in a
+		// static: consent can outlive an Activity recreation, and the Intent is
+		// the only thing Android promises to hand back.
+		HypxrCaptureExtras.putInto(consent, capture);
 		try
 		{
 			context.startActivity(consent);
@@ -82,7 +86,7 @@ final class HypxrRecorderController
 		}
 	}
 
-	static boolean handleActivityResult(Activity activity, int requestCode, int resultCode, Intent data)
+	static boolean handleActivityResult(Activity activity, int requestCode, int resultCode, Intent data, HypxrCaptureRequest capture)
 	{
 		if (requestCode != CONSENT_REQUEST)
 			return false;
@@ -99,6 +103,7 @@ final class HypxrRecorderController
 		service.setAction(HypxrRecorderService.ACTION_BEGIN);
 		service.putExtra(HypxrRecorderService.EXTRA_RESULT_CODE, resultCode);
 		service.putExtra(HypxrRecorderService.EXTRA_RESULT_DATA, data);
+		HypxrCaptureExtras.putInto(service, capture == null ? HypxrCaptureRequest.NONE : capture);
 		try
 		{
 			activity.startForegroundService(service);

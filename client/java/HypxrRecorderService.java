@@ -24,6 +24,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.Surface;
 import android.view.WindowManager;
 
@@ -56,6 +57,9 @@ public final class HypxrRecorderService extends Service
 	private final HypxrOnce finishGate = new HypxrOnce();
 	private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
 	private final HypxrRecorderProgress progress = new HypxrRecorderProgress();
+	// The forensic record of this recording. It exists from the first moment
+	// the service does, so a capture that dies during setup still writes one.
+	private final HypxrRecorderSidecar sidecar = new HypxrRecorderSidecar();
 	private MediaProjection projection;
 	private MediaProjection.Callback projectionCallback;
 	private HypxrCallbackRegistration callbackRegistration;
@@ -68,17 +72,7 @@ public final class HypxrRecorderService extends Service
 	private HypxrRecordingFiles files;
 	private boolean muxerStarted;
 	private int trackIndex = -1;
-	private int width;
-	private int height;
-	private int density;
-	private int sourceWidth;
-	private int sourceHeight;
-	private int frameRate;
-	private int bitRate;
 	private long startedAtMs;
-	private boolean watchdogTriggered;
-	private long displayPauseCount;
-	private long displayResumeCount;
 	private volatile String stopReason = "user";
 	private final Runnable progressWatchdog = new Runnable()
 	{
@@ -90,7 +84,7 @@ public final class HypxrRecorderService extends Service
 			long nowMs = SystemClock.elapsedRealtime();
 			if (progress.stalled(nowMs, WATCHDOG_TIMEOUT_MS))
 			{
-				watchdogTriggered = true;
+				sidecar.watchdogTriggered = true;
 				Log.e(TAG, "capture made no encoded-frame progress for " + WATCHDOG_TIMEOUT_MS + "ms; stopping");
 				requestStop("watchdog-no-encoded-frame-progress");
 				return;
@@ -130,7 +124,8 @@ public final class HypxrRecorderService extends Service
 		}
 		try
 		{
-			begin(intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED), resultData);
+			begin(intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED), resultData,
+				HypxrCaptureExtras.fromIntent(intent));
 		}
 		catch (Exception e)
 		{
@@ -147,25 +142,27 @@ public final class HypxrRecorderService extends Service
 		return intent.getParcelableExtra(EXTRA_RESULT_DATA);
 	}
 
-	private void begin(int resultCode, Intent resultData) throws IOException
+	private void begin(int resultCode, Intent resultData, HypxrCaptureRequest requested) throws IOException
 	{
 		if (projection != null)
 			throw new IllegalStateException("capture already active");
 
-		DisplayMetrics metrics = new DisplayMetrics();
-		WindowManager windowManager = (WindowManager)getSystemService(Context.WINDOW_SERVICE);
-		windowManager.getDefaultDisplay().getRealMetrics(metrics);
-		sourceWidth = metrics.widthPixels;
-		sourceHeight = metrics.heightPixels;
-		HypxrCaptureGeometry geometry = HypxrCaptureGeometry.fitWidth(sourceWidth, sourceHeight,
-			getResources().getInteger(R.integer.hypxr_recorder_max_width));
-		width = geometry.width;
-		height = geometry.height;
-		density = metrics.densityDpi;
-		frameRate = getResources().getInteger(R.integer.hypxr_recorder_frame_rate);
-		bitRate = getResources().getInteger(R.integer.hypxr_recorder_bit_rate);
-		if (frameRate <= 0 || bitRate <= 0)
-			throw new IOException("invalid capture rate " + frameRate + "fps/" + bitRate + "bps");
+		// Read the capture source now, not once per process: Meta's capture
+		// properties reshape the surface between recordings, and a cached size
+		// from process start would describe the wrong recording.
+		readCaptureSource();
+
+		HypxrCaptureSettings settings = requested.resolve(
+			getResources().getInteger(R.integer.hypxr_recorder_max_width),
+			getResources().getInteger(R.integer.hypxr_recorder_frame_rate),
+			getResources().getInteger(R.integer.hypxr_recorder_bit_rate));
+		sidecar.settings = settings;
+		if (settings.fromControl())
+			Log.i(TAG, "host asked for capture " + requested + "; using " + settings);
+		for (String clamp: settings.clamps)
+			Log.w(TAG, "capture request clamped: " + clamp);
+		if (settings.frameRate <= 0 || settings.bitRateBps <= 0)
+			throw new IOException("invalid capture rate " + settings.frameRate + "fps/" + settings.bitRateBps + "bps");
 
 		File directory = HypxrRecordingFiles.directory(this);
 		if (directory == null)
@@ -189,12 +186,16 @@ public final class HypxrRecorderService extends Service
 		MediaProjection.Callback registeredCallback = projectionCallback;
 		callbackRegistration = new HypxrCallbackRegistration(() -> registeredProjection.unregisterCallback(registeredCallback));
 
-		MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-		format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-		format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
-		format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
-		format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 		codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+		HypxrCaptureGeometry geometry = fitToEncoder(codec, settings.maxWidthPx);
+		sidecar.width = geometry.width;
+		sidecar.height = geometry.height;
+
+		MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, geometry.width, geometry.height);
+		format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+		format.setInteger(MediaFormat.KEY_BIT_RATE, settings.bitRateBps);
+		format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.frameRate);
+		format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 		codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
 		inputSurface = codec.createInputSurface();
 		muxer = new MediaMuxer(files.partial.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
@@ -205,14 +206,14 @@ public final class HypxrRecorderService extends Service
 			@Override
 			public void onPaused()
 			{
-				displayPauseCount++;
+				sidecar.virtualDisplayPauses++;
 				Log.w(TAG, "capture virtual display paused");
 			}
 
 			@Override
 			public void onResumed()
 			{
-				displayResumeCount++;
+				sidecar.virtualDisplayResumes++;
 				Log.i(TAG, "capture virtual display resumed");
 			}
 
@@ -222,23 +223,132 @@ public final class HypxrRecorderService extends Service
 				Log.w(TAG, "capture virtual display stopped");
 			}
 		};
-		display = projection.createVirtualDisplay("HypXR Recorder", width, height, density,
+		display = projection.createVirtualDisplay("HypXR Recorder", geometry.width, geometry.height, sidecar.densityDpi,
 			DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, displayCallback, watchdogHandler);
 		if (display == null)
 			throw new IOException("MediaProjection did not create a virtual display");
+		sidecar.virtualDisplayWidth = geometry.width;
+		sidecar.virtualDisplayHeight = geometry.height;
 
 		startedAtMs = SystemClock.elapsedRealtime();
 		progress.start(startedAtMs);
 		if (!HypxrRecorderController.STATE.recordingStarted(files.partial.getAbsolutePath()))
 			throw new IllegalStateException("recorder state changed during setup");
 		writeStatus(this, HypxrRecorderController.STATE, files);
-		startForeground(NOTIFICATION_ID, notification("Recording " + width + "x" + height));
-		Log.i(TAG, "recording started: " + files.partial + ", source=" + sourceWidth + "x" + sourceHeight +
-			" capture=" + width + "x" + height + "@" + frameRate + " AVC " + bitRate + "bps");
+		startForeground(NOTIFICATION_ID, notification("Recording " + geometry));
+		Log.i(TAG, "recording started: " + files.partial + ", source=" + sidecar.sourceWidth + "x" + sidecar.sourceHeight +
+			" capture=" + geometry + "@" + settings.frameRate + " AVC " + settings.bitRateBps + "bps (" + settings.source() + ")");
 
 		drainThread = new Thread(this::drainEncoder, "hypxr-recorder-drain");
 		drainThread.start();
 		watchdogHandler.postDelayed(progressWatchdog, WATCHDOG_INTERVAL_MS);
+	}
+
+	// Everything the recorder can learn about the surface it is about to
+	// mirror. The three answers are recorded separately on purpose: nobody has
+	// yet established which of them Meta's capture properties move, and a run
+	// where they disagree is the evidence that settles it.
+	@SuppressWarnings("deprecation")
+	private void readCaptureSource()
+	{
+		DisplayManager displays = (DisplayManager)getSystemService(Context.DISPLAY_SERVICE);
+		Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
+		if (display == null)
+			throw new IllegalStateException("no default display to capture");
+
+		DisplayMetrics metrics = new DisplayMetrics();
+		display.getRealMetrics(metrics);
+		sidecar.sourceWidth = metrics.widthPixels;
+		sidecar.sourceHeight = metrics.heightPixels;
+		sidecar.densityDpi = metrics.densityDpi;
+		sidecar.displayRefreshRateHz = display.getRefreshRate();
+
+		Display.Mode mode = display.getMode();
+		if (mode != null)
+		{
+			sidecar.displayModeWidth = mode.getPhysicalWidth();
+			sidecar.displayModeHeight = mode.getPhysicalHeight();
+		}
+
+		if (Build.VERSION.SDK_INT >= 30)
+		{
+			WindowManager windowManager = (WindowManager)getSystemService(Context.WINDOW_SERVICE);
+			if (windowManager != null)
+			{
+				android.graphics.Rect bounds = windowManager.getCurrentWindowMetrics().getBounds();
+				sidecar.windowMetricsWidth = bounds.width();
+				sidecar.windowMetricsHeight = bounds.height();
+			}
+		}
+
+		Log.i(TAG, "capture source: metrics=" + sidecar.sourceWidth + "x" + sidecar.sourceHeight +
+			" mode=" + sidecar.displayModeWidth + "x" + sidecar.displayModeHeight +
+			" window=" + sidecar.windowMetricsWidth + "x" + sidecar.windowMetricsHeight +
+			" density=" + sidecar.densityDpi + " refresh=" + sidecar.displayRefreshRateHz);
+	}
+
+	// A reshaped source can be far larger than the near-square view this
+	// recorder was written against -- a stereo capture surface is 3840x1920 --
+	// so the encoder's own limits, not an assumption, decide what fits.
+	private HypxrCaptureGeometry fitToEncoder(MediaCodec encoder, int maximumWidth)
+	{
+		int maximumHeight = 0;
+		int widthAlignment = 2;
+		int heightAlignment = 2;
+		MediaCodecInfo.VideoCapabilities capabilities = null;
+		try
+		{
+			capabilities = encoder.getCodecInfo()
+				.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+				.getVideoCapabilities();
+			widthAlignment = Math.max(2, capabilities.getWidthAlignment());
+			heightAlignment = Math.max(2, capabilities.getHeightAlignment());
+			int encoderWidth = capabilities.getSupportedWidths().getUpper();
+			maximumHeight = capabilities.getSupportedHeights().getUpper();
+			if (encoderWidth < maximumWidth)
+			{
+				sidecar.geometryNotes.add("encoder width limit " + encoderWidth + " below requested " + maximumWidth);
+				maximumWidth = encoderWidth;
+			}
+		}
+		catch (Exception e)
+		{
+			Log.w(TAG, "cannot read encoder limits; assuming two-pixel alignment", e);
+			sidecar.geometryNotes.add("encoder limits unavailable: " + e);
+			capabilities = null;
+		}
+
+		HypxrCaptureGeometry geometry = HypxrCaptureGeometry.fit(sidecar.sourceWidth, sidecar.sourceHeight,
+			maximumWidth, maximumHeight, widthAlignment, heightAlignment);
+
+		// Width and height can each be supported while the pair is not. Give
+		// up capture area rather than let configure() throw.
+		int attemptWidth = maximumWidth;
+		while (capabilities != null && !sizeSupported(capabilities, geometry) && attemptWidth > HypxrCaptureRequest.MINIMUM_WIDTH_PX)
+		{
+			attemptWidth /= 2;
+			HypxrCaptureGeometry smaller = HypxrCaptureGeometry.fit(sidecar.sourceWidth, sidecar.sourceHeight,
+				attemptWidth, maximumHeight, widthAlignment, heightAlignment);
+			sidecar.geometryNotes.add("encoder refused " + geometry + "; trying " + smaller);
+			geometry = smaller;
+		}
+
+		if (geometry.width != sidecar.sourceWidth || geometry.height != sidecar.sourceHeight)
+			sidecar.geometryNotes.add("source " + sidecar.sourceWidth + "x" + sidecar.sourceHeight + " captured as " + geometry);
+		return geometry;
+	}
+
+	private static boolean sizeSupported(MediaCodecInfo.VideoCapabilities capabilities, HypxrCaptureGeometry geometry)
+	{
+		try
+		{
+			return capabilities.isSizeSupported(geometry.width, geometry.height);
+		}
+		catch (Exception e)
+		{
+			Log.w(TAG, "encoder cannot answer for " + geometry + "; using it anyway", e);
+			return true;
+		}
 	}
 
 	private void drainEncoder()
@@ -470,15 +580,14 @@ public final class HypxrRecorderService extends Service
 	{
 		if (files == null)
 			return;
-		long samples = progress.sampleCount();
-		double cadence = elapsedMs <= 0 ? 0 : samples * 1000.0 / elapsedMs;
-		String json = String.format(Locale.ROOT,
-			"{\n  \"backend\": \"android-mediaprojection\",\n  \"codec\": \"video/avc\",\n  \"source_width\": %d,\n  \"source_height\": %d,\n  \"width\": %d,\n  \"height\": %d,\n  \"density_dpi\": %d,\n  \"requested_fps\": %d,\n  \"requested_bit_rate\": %d,\n  \"samples\": %d,\n  \"elapsed_ms\": %d,\n  \"measured_fps\": %.3f,\n  \"first_sample_delay_ms\": %d,\n  \"last_sample_elapsed_ms\": %d,\n  \"maximum_sample_gap_ms\": %d,\n  \"watchdog_triggered\": %s,\n  \"virtual_display_pauses\": %d,\n  \"virtual_display_resumes\": %d,\n  \"audio\": false,\n  \"stop_reason\": \"%s\",\n  \"error\": %s\n}\n",
-			sourceWidth, sourceHeight, width, height, density, frameRate, bitRate, samples, elapsedMs, cadence,
-			progress.firstSampleDelayMs(), progress.lastSampleElapsedMs(), progress.maximumGapMs(),
-			watchdogTriggered ? "true" : "false", displayPauseCount, displayResumeCount, jsonEscape(stopReason),
-			error == null ? "null" : "\"" + jsonEscape(error) + "\"");
-		writeFile(files.metadata, json);
+		sidecar.samples = progress.sampleCount();
+		sidecar.elapsedMs = elapsedMs;
+		sidecar.firstSampleDelayMs = progress.firstSampleDelayMs();
+		sidecar.lastSampleElapsedMs = progress.lastSampleElapsedMs();
+		sidecar.maximumGapMs = progress.maximumGapMs();
+		sidecar.stopReason = stopReason;
+		sidecar.error = error;
+		writeFile(files.metadata, sidecar.render());
 	}
 
 	static void writeStatus(Context context, HypxrRecorderStateMachine state, HypxrRecordingFiles files)

@@ -3,8 +3,10 @@
 #include "application.h"
 #include "jnipp.h"
 
+#include <algorithm>
 #include <android/native_activity.h>
 #include <jni.h>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -181,7 +183,17 @@ std::string hypxr_recorder_control::output_directory()
 	return result;
 }
 
-from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_id, recorder_command_kind command_kind)
+// The Java control surface takes ints. A request larger than an int can only
+// come from a host asking for something absurd, and saturating here keeps that
+// absurd value on the far side of the clamp instead of wrapping it into a
+// small, plausible-looking one.
+static jint to_java_int(uint32_t value)
+{
+	constexpr uint32_t maximum = uint32_t(std::numeric_limits<jint>::max());
+	return jint(std::min(value, maximum));
+}
+
+from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_id, recorder_command_kind command_kind, const recorder_capture_request & capture)
 {
 	from_headset::recorder_status result{
 	        .request_id = request_id,
@@ -213,7 +225,7 @@ from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_i
 		result.detail = "Android activity class unavailable";
 		return result;
 	}
-	jmethodID method = env.GetMethodID(activity_class, "hypxrRecorderCommand", "(I)Landroid/os/Bundle;");
+	jmethodID method = env.GetMethodID(activity_class, "hypxrRecorderCommand", "(IIII)Landroid/os/Bundle;");
 	if (clear_exception(env) || !method)
 	{
 		env.DeleteLocalRef(activity_class);
@@ -221,7 +233,10 @@ from_headset::recorder_status hypxr_recorder_control::command(uint64_t request_i
 		return result;
 	}
 
-	jobject bundle = env.CallObjectMethod(act, method, static_cast<jint>(command_kind));
+	jobject bundle = env.CallObjectMethod(act, method, static_cast<jint>(command_kind),
+	                                      to_java_int(capture.max_width_px),
+	                                      to_java_int(capture.fps),
+	                                      to_java_int(capture.bitrate_bps));
 	env.DeleteLocalRef(activity_class);
 	const bool bundle_exception = clear_exception(env);
 	if (bundle_exception || !bundle)

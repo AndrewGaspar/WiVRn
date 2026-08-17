@@ -168,7 +168,7 @@ void scenes::stream::operator()(to_headset::running_applications && apps)
 void scenes::stream::operator()(to_headset::recorder_control && control)
 {
 #ifdef __ANDROID__
-	network_session->send_control(hypxr_recorder_control::command(control.request_id, control.command));
+	network_session->send_control(hypxr_recorder_control::command(control.request_id, control.command, control.capture));
 #else
 	network_session->send_control(from_headset::recorder_status{
 	        .request_id = control.request_id,

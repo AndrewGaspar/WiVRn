@@ -42,7 +42,7 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 		{
 			if (METHOD_START.equals(method))
 			{
-				if (!HypxrRecorderController.startFromControl(getContext()))
+				if (!HypxrRecorderController.startFromControl(getContext(), HypxrCaptureExtras.fromBundle(extras)))
 				{
 					HypxrRecorderStateMachine.Snapshot snapshot = HypxrRecorderController.STATE.snapshot();
 					int result = resultCode(snapshot.result);

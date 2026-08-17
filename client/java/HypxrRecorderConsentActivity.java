@@ -9,12 +9,18 @@ public final class HypxrRecorderConsentActivity extends Activity
 {
 	private static final String TAG = "HypxrRecorder";
 	private boolean requested;
+	// Read from the Intent, which Android preserves across recreation, so a
+	// recreated consent Activity still starts the capture the host asked for.
+	// An "adb shell am start ... --ei hypxr-max-width-px N" carries the same
+	// extras when there is no host connection.
+	private HypxrCaptureRequest capture = HypxrCaptureRequest.NONE;
 
 	@Override
 	protected void onCreate(Bundle savedInstanceState)
 	{
 		super.onCreate(savedInstanceState);
-		Log.i(TAG, "consent activity onCreate");
+		capture = HypxrCaptureExtras.fromIntent(getIntent());
+		Log.i(TAG, "consent activity onCreate capture: " + capture);
 		if (!HypxrRecorderController.enabled(this))
 		{
 			finish();
@@ -42,7 +48,7 @@ public final class HypxrRecorderConsentActivity extends Activity
 	{
 		super.onActivityResult(requestCode, resultCode, data);
 		Log.i(TAG, "consent activity result request=" + requestCode + " result=" + resultCode);
-		if (HypxrRecorderController.handleActivityResult(this, requestCode, resultCode, data))
+		if (HypxrRecorderController.handleActivityResult(this, requestCode, resultCode, data, capture))
 			finish();
 		else
 			Log.w(TAG, "ignoring unrelated activity result request=" + requestCode);

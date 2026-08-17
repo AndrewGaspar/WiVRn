@@ -6,7 +6,9 @@
 
 namespace hypxr_recorder_control
 {
-wivrn::from_headset::recorder_status command(uint64_t request_id, wivrn::recorder_command_kind command);
+// capture is only meaningful for a start command; the Java side clamps it and
+// records what it did in the recording's sidecar.
+wivrn::from_headset::recorder_status command(uint64_t request_id, wivrn::recorder_command_kind command, const wivrn::recorder_capture_request & capture = {});
 bool supported();
 
 // Absolute path of the recorder output directory, empty when this build has no
