@@ -243,6 +243,15 @@ xr::instance::instance(std::string_view application_name, std::vector<const char
 		spdlog::info("    {}", i);
 	}
 
+	{
+		bool enumerated = std::ranges::any_of(all_extensions, [](const XrExtensionProperties & e) {
+			return strcmp(e.extensionName, XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME) == 0;
+		});
+		spdlog::info("[guardian] XR_META_boundary_visibility: enumerated={} enabled={}",
+		             enumerated,
+		             has_extension(XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME));
+	}
+
 	if (debug_utils_found)
 	{
 		XrDebugUtilsMessengerCreateInfoEXT debug_messenger_info{

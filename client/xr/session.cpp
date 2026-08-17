@@ -19,6 +19,7 @@
 
 #include "session.h"
 
+#include "application.h"
 #include "details/enumerate.h"
 #include "openxr/openxr.h"
 #include "utils/contains.h"
@@ -26,6 +27,7 @@
 #include "xr/system.h"
 #include "xr/to_string.h"
 #include <ranges>
+#include <spdlog/spdlog.h>
 #include <vulkan/vulkan.h>
 #include <openxr/openxr_platform.h>
 
@@ -60,6 +62,9 @@ xr::session::session(xr::instance & inst, xr::system & sys, vk::raii::Instance &
 
 	if (inst.has_extension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))
 		xrPerfSettingsSetPerformanceLevelEXT = inst.get_proc<PFN_xrPerfSettingsSetPerformanceLevelEXT>("xrPerfSettingsSetPerformanceLevelEXT");
+
+	if (inst.has_extension(XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME) and sys.boundary_visibility_supported())
+		xrRequestBoundaryVisibilityMETA = inst.get_proc<PFN_xrRequestBoundaryVisibilityMETA>("xrRequestBoundaryVisibilityMETA");
 }
 
 std::vector<XrReferenceSpaceType> xr::session::get_reference_spaces() const
@@ -158,8 +163,15 @@ void xr::session::end_frame(XrTime display_time, const std::vector<XrComposition
 	        .layers = layers.data(),
 	};
 
-	auto lock = queue->lock();
-	CHECK_XR(xrEndFrame(id, &end_info));
+	{
+		auto lock = queue->lock();
+		CHECK_XR(xrEndFrame(id, &end_info));
+	}
+
+	// After the frame (incl. any passthrough layer) is submitted, (re-)assert the
+	// desired boundary visibility. Cheap: a no-op unless the extension is available
+	// and a state change is pending.
+	update_boundary_visibility();
 }
 
 void xr::session::begin_session(XrViewConfigurationType view_config)
@@ -369,6 +381,11 @@ void xr::session::enable_passthrough(xr::system & system)
 	{
 		passthrough.emplace<xr::passthrough_alpha_blend>();
 	}
+
+	// Boundary suppression is (re-)asserted per frame from update_boundary_visibility()
+	// once the passthrough layer is actually rendering; re-arm here so a fresh passthrough
+	// session starts requesting again.
+	boundary_suppression_accepted = false;
 }
 
 void xr::session::disable_passthrough()
@@ -376,6 +393,64 @@ void xr::session::disable_passthrough()
 	if (std::holds_alternative<std::monostate>(passthrough))
 		return;
 	passthrough.emplace<std::monostate>();
+
+	// update_boundary_visibility() will request NOT_SUPPRESSED on the next frame now
+	// that passthrough is off (the runtime also re-shows the boundary automatically).
+}
+
+XrResult xr::session::request_boundary_visibility(XrBoundaryVisibilityMETA visibility)
+{
+	if (not xrRequestBoundaryVisibilityMETA)
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+	XrResult res = xrRequestBoundaryVisibilityMETA(id, visibility);
+	const char * vis = (visibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META) ? "SUPPRESSED" : "NOT_SUPPRESSED";
+	if (res == XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META)
+		spdlog::info("[guardian] requested {} -> result=XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META (passthrough not rendering yet)", vis);
+	else
+		spdlog::info("[guardian] requested {} -> result={}", vis, xr::to_string(res));
+	return res;
+}
+
+void xr::session::update_boundary_visibility()
+{
+	if (not xrRequestBoundaryVisibilityMETA)
+		return;
+
+	const bool passthrough_active = not std::holds_alternative<std::monostate>(passthrough);
+	const bool want_suppressed = passthrough_active and application::get_config().suppress_boundary;
+
+	if (want_suppressed)
+	{
+		// Keep requesting until the runtime accepts (it declines with NOT_ALLOWED
+		// until a passthrough layer is actually rendering). Stop hammering once
+		// accepted; on_boundary_visibility_changed re-arms if it flips back.
+		if (not boundary_suppression_accepted and not boundary_suppression_active)
+		{
+			if (request_boundary_visibility(XR_BOUNDARY_VISIBILITY_SUPPRESSED_META) == XR_SUCCESS)
+				boundary_suppression_accepted = true;
+		}
+	}
+	else
+	{
+		// Passthrough off or the setting was turned off: restore the boundary once.
+		if (boundary_suppression_accepted or boundary_suppression_active)
+		{
+			request_boundary_visibility(XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META);
+			boundary_suppression_accepted = false;
+			boundary_suppression_active = false;
+		}
+	}
+}
+
+void xr::session::on_boundary_visibility_changed(XrBoundaryVisibilityMETA visibility)
+{
+	boundary_suppression_active = (visibility == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META);
+	// If the runtime re-showed the boundary while we still want it hidden, re-arm so
+	// update_boundary_visibility() requests suppression again.
+	if (not boundary_suppression_active)
+		boundary_suppression_accepted = false;
+	spdlog::info("[guardian] event: boundary now {}", boundary_suppression_active ? "SUPPRESSED" : "NOT_SUPPRESSED");
 }
 
 void xr::session::set_performance_level(XrPerfSettingsDomainEXT domain, XrPerfSettingsLevelEXT level)

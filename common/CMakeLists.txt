@@ -102,6 +102,11 @@ if (WIVRN_BUILD_TEST)
         ${CMAKE_CURRENT_SOURCE_DIR}/../client/hypxr_recorder_transfer.cpp)
     target_include_directories(recorder-transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     target_link_libraries(recorder-transfer PRIVATE wivrn-common spdlog::spdlog)
+
+    # The take's WAV header is header-only arithmetic with no Android in it, so
+    # it is checked here rather than on a headset. Same guard, same reason.
+    add_executable(take-wav ${CMAKE_CURRENT_SOURCE_DIR}/../client/test/test_hypxr_take_wav.cpp)
+    target_include_directories(take-wav PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     endif()
 
     # Every one of these tests is written with assert(). A release-flavoured
@@ -110,7 +115,7 @@ if (WIVRN_BUILD_TEST)
     # exactly what they did until this line was added. Keep assertions on
     # whatever the build type is. (recorder-transfer only exists where the
     # client sources do — see the EXISTS guard above.)
-    foreach(target recorder-packets recorder-names recorder-transfer)
+    foreach(target recorder-packets recorder-names recorder-transfer take-wav)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE -UNDEBUG)
         endif()

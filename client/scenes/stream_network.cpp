@@ -20,7 +20,10 @@
 #include "stream.h"
 
 #ifdef __ANDROID__
+#include "android/hypxr_recorder_control.h"
 #include "application.h"
+#include "xr/instance.h"
+#include <ctime>
 #endif
 
 #include "utils/named_thread.h"
@@ -162,6 +165,93 @@ void scenes::stream::operator()(to_headset::application_icon && icon)
 void scenes::stream::operator()(to_headset::running_applications && apps)
 {
 	*running_applications.lock() = std::move(apps);
+}
+
+#ifdef __ANDROID__
+namespace
+{
+// The three clocks a take has to reconcile, read as close together as three
+// calls allow. XrTime is what every packet this client streams is stamped with;
+// Camera2 reports its sensor timestamps on CLOCK_MONOTONIC or CLOCK_BOOTTIME
+// depending on what SENSOR_INFO_TIMESTAMP_SOURCE says, and Horizon OS does not
+// document which. Sampling all three here is what lets the take convert either
+// answer instead of guessing one.
+//
+// It happens on the network thread, on the way to the take, so the immersive
+// frame loop is not involved at any point.
+void sample_clocks(xr::instance & instance, wivrn::recorder_device_take_request & take)
+{
+	timespec monotonic{};
+	timespec boottime{};
+	clock_gettime(CLOCK_MONOTONIC, &monotonic);
+	const XrTime now = instance.now();
+	clock_gettime(CLOCK_BOOTTIME, &boottime);
+
+	take.xr_time_ns = int64_t(now);
+	take.monotonic_ns = int64_t(monotonic.tv_sec) * 1'000'000'000 + monotonic.tv_nsec;
+	take.boottime_ns = int64_t(boottime.tv_sec) * 1'000'000'000 + boottime.tv_nsec;
+}
+} // namespace
+#endif
+
+void scenes::stream::operator()(to_headset::recorder_control && control)
+{
+	const bool is_take = control.command == recorder_command_kind::take_start or
+	                     control.command == recorder_command_kind::take_stop or
+	                     control.command == recorder_command_kind::take_status;
+#ifdef __ANDROID__
+	if (is_take)
+	{
+		sample_clocks(instance, control.take);
+		network_session->send_control(hypxr_recorder_control::device_take(control.request_id, control.command, control.take));
+		return;
+	}
+	network_session->send_control(hypxr_recorder_control::command(control.request_id, control.command, control.capture));
+#else
+	network_session->send_control(from_headset::recorder_status{
+	        .request_id = control.request_id,
+	        .result = recorder_result::unsupported,
+	        .state = recorder_state::unavailable,
+	        .detail = is_take ? "device takes are only available on Android"
+	                          : "recorder control is only available on Android",
+	});
+#endif
+}
+
+void scenes::stream::operator()(to_headset::recorder_list && request)
+{
+	if (not recorder_transfer)
+	{
+		network_session->send_control(from_headset::recorder_listing{
+		        .request_id = request.request_id,
+		        .result = recorder_result::unsupported,
+		        .detail = "recorder control is not available on this client",
+		});
+		return;
+	}
+
+	recorder_transfer->list(request.request_id);
+}
+
+void scenes::stream::operator()(to_headset::recorder_pull && request)
+{
+	if (not recorder_transfer)
+	{
+		network_session->send_control(from_headset::recorder_transfer_end{
+		        .request_id = request.request_id,
+		        .result = recorder_result::unsupported,
+		        .detail = "recorder control is not available on this client",
+		});
+		return;
+	}
+
+	recorder_transfer->pull(request);
+}
+
+void scenes::stream::operator()(to_headset::recorder_pull_cancel && request)
+{
+	if (recorder_transfer)
+		recorder_transfer->cancel(request.request_id);
 }
 
 void scenes::stream::start_application(std::string appid)

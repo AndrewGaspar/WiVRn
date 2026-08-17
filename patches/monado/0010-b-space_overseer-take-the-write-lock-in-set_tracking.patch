@@ -1,0 +1,38 @@
+From c0f70647a4f4720aac3d0531927a0cf58c4c8477 Mon Sep 17 00:00:00 2001
+From: Andrew Gaspar <andrew.gaspar@outlook.com>
+Date: Mon, 3 Aug 2026 07:49:52 -0600
+Subject: [PATCH 10/10] b/space_overseer: take the write lock in
+ set_tracking_origin_offset
+
+set_tracking_origin_offset() takes the read lock and then calls
+update_offset_write_locked(), which writes u_space::type and
+u_space::offset.pose. Every other mutator in the file (recenter_local_spaces,
+set_reference_space_offset, add_device_helper) takes the write lock for the
+same operation. A caller changing a tracking origin offset while another
+thread resolves a relation chain is therefore a plain data race on the
+offset pose - it can read a torn pose, or an offset from a space whose type
+has already been flipped to U_SPACE_TYPE_NULL.
+
+Nothing in tree called this from a second thread before, which is presumably
+why it went unnoticed.
+---
+ src/xrt/base/b_space_overseer.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/base/b_space_overseer.c b/src/xrt/base/b_space_overseer.c
+index d5608aff3..d2ce53dba 100644
+--- a/src/xrt/base/b_space_overseer.c
++++ b/src/xrt/base/b_space_overseer.c
+@@ -1035,7 +1035,8 @@ set_tracking_origin_offset(struct xrt_space_overseer *xso,
+ 	struct b_space_overseer *uso = b_space_overseer(xso);
+ 	xrt_result_t xret = XRT_SUCCESS;
+ 
+-	pthread_rwlock_rdlock(&uso->lock);
++	// Mutates the space graph, so the write lock and not the read one.
++	pthread_rwlock_wrlock(&uso->lock);
+ 
+ 	struct u_space *us = find_xto_space_read_locked(uso, xto);
+ 	if (!space_is_offset_compatible(us)) {
+-- 
+2.55.0
+

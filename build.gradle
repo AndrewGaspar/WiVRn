@@ -115,7 +115,26 @@ android {
         def showImguiDemo = project.hasProperty('wivrn_show_imgui_demo') ? wivrn_show_imgui_demo : 'OFF'
         def showDebugMenu = project.hasProperty('wivrn_show_debug_menu') ? wivrn_show_debug_menu : 'OFF'
         def compressGlb = project.hasProperty('wivrn_compress_glb') ? wivrn_compress_glb : 'OFF'
+        def hypxrRecorderProbe = project.hasProperty('hypxr_recorder_probe') && project.hypxr_recorder_probe == 'ON'
+        resValue "bool", "hypxr_recorder_probe_enabled", hypxrRecorderProbe.toString()
+        resValue "integer", "hypxr_recorder_max_width", project.hasProperty('hypxr_recorder_max_width') ? hypxr_recorder_max_width : '1920'
+        resValue "integer", "hypxr_recorder_frame_rate", project.hasProperty('hypxr_recorder_frame_rate') ? hypxr_recorder_frame_rate : '30'
+        resValue "integer", "hypxr_recorder_bit_rate", project.hasProperty('hypxr_recorder_bit_rate') ? hypxr_recorder_bit_rate : '8000000'
+        // Device-side take defaults. 1280x960 is the one passthrough camera
+        // size Meta has offered on every Horizon OS release that has the API at
+        // all -- v83 adds 1280x1280 and several others -- so it is the size a
+        // take gets when nobody asks for one. 30 fps and 10 Mbit/s per camera
+        // are a judder budget, not a codec limit: two encoders run while the
+        // same XR2 decodes and composites the WiVRn stream.
+        resValue "integer", "hypxr_take_camera_width", project.hasProperty('hypxr_take_camera_width') ? hypxr_take_camera_width : '1280'
+        resValue "integer", "hypxr_take_camera_height", project.hasProperty('hypxr_take_camera_height') ? hypxr_take_camera_height : '960'
+        resValue "integer", "hypxr_take_camera_frame_rate", project.hasProperty('hypxr_take_camera_frame_rate') ? hypxr_take_camera_frame_rate : '30'
+        resValue "integer", "hypxr_take_camera_bit_rate", project.hasProperty('hypxr_take_camera_bit_rate') ? hypxr_take_camera_bit_rate : '10000000'
         def fetchcontentBaseDir = project.hasProperty('fetchcontent_base_dir') ? ['-DFETCHCONTENT_BASE_DIR=' + fetchcontent_base_dir] : []
+        // Version the client reports, defaults to git describe. Set it to build
+        // a client identifying itself as a given release, like the server build
+        // does with -DGIT_DESC.
+        def gitDesc = project.hasProperty('wivrn_git_desc') ? ['-DGIT_DESC=' + wivrn_git_desc] : []
 
         externalNativeBuild {
             def css = project.hasProperty('wivrn_css') ? project.wivrn_css: "images/wivrn-local.css"
@@ -140,12 +159,16 @@ android {
                           '-DWIVRN_CLIENT_DEBUG_MENU=' + showDebugMenu,
                           '-DWIVRN_CSS=' + css,
                           '-DWIVRN_COMPRESS_GLB=' + compressGlb] +
-                          fetchcontentBaseDir
+                          fetchcontentBaseDir + gitDesc
                 resValue "string", "app_name", project.hasProperty('wivrn_app_name') ? project.wivrn_app_name : "WiVRn Local"
                 abiFilters 'arm64-v8a'//, 'x86_64'
             }
 
         }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     signingConfigs {
@@ -229,6 +252,9 @@ android {
 
             assets.srcDirs = ['assets', layout.buildDirectory.dir("assets")]
         }
+        test {
+            java.srcDirs = ['client/test/java']
+        }
     }
 
     externalNativeBuild {
@@ -244,4 +270,8 @@ android {
         // It probably works with merge${variant.name.capitalize()}Assets too
         tasks["generate${variant.name.capitalize()}Assets"].dependsOn "externalNativeBuild${variant.name.capitalize()}"
     }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
 }

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Development fallback for direct Quest 3 control and artifact transfer.
+# Normal start/stop/status control uses WiVRn's encrypted control channel.
+
+package=${HYPXRRECORDER_PACKAGE:-org.meumeu.wivrn.local}
+consent_activity=org.meumeu.wivrn.HypxrRecorderConsentActivity
+command_receiver=org.meumeu.wivrn.HypxrRecorderCommandReceiver
+output="/sdcard/Android/data/${package}/files/Movies/HypXRRecorder"
+command=${1:-status}
+
+case "$command" in
+    start)
+        if ! start_output=$(adb shell am start -W -n "${package}/${consent_activity}" 2>&1); then
+            printf '%s\n' "$start_output" >&2
+            exit 1
+        fi
+        printf '%s\n' "$start_output"
+        if [[ "$start_output" == *"Error type"* || "$start_output" == *"Error:"* ]]; then
+            exit 1
+        fi
+        echo "Accept the visible system capture prompt inside the headset."
+        ;;
+    stop)
+        adb shell am broadcast -n "${package}/${command_receiver}" -a org.meumeu.wivrn.HYPXR_RECORD_STOP
+        ;;
+    status)
+        adb shell cat "${output}/status.json"
+        ;;
+    pull)
+        destination=${2:-./HypXRRecorder}
+        mkdir -p "$destination"
+        adb pull "${output}/." "$destination/"
+        ;;
+    logcat)
+        exec adb logcat -s HypxrRecorder
+        ;;
+    *)
+        echo "usage: $0 {start|stop|status|pull [directory]|logcat}" >&2
+        exit 2
+        ;;
+esac
