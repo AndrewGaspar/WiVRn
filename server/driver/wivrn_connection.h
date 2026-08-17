@@ -73,6 +73,15 @@ public:
 	{
 		return active;
 	}
+
+	// The control connection's own socket, for the kernel's view of it
+	// (TCP_INFO). Bulk transfers ride this connection, so its round trip is the
+	// round trip they are queuing behind.
+	int control_fd() const
+	{
+		return control.get_fd();
+	}
+
 	void reset(std::stop_token stop, TCP && tcp, std::function<void()> tick = {});
 	void shutdown();
 
