@@ -199,6 +199,13 @@ enum class recorder_command_kind : uint8_t
 	start,
 	stop,
 	status,
+	// The device-side take: passthrough cameras and the raw microphone,
+	// recorded at their own sources rather than off the composited screen.
+	// It is a separate lifecycle from the MediaProjection recording above --
+	// both can run at once, and neither stops the other.
+	take_start,
+	take_stop,
+	take_status,
 };
 
 enum class recorder_state : uint8_t
@@ -231,6 +238,32 @@ struct recorder_capture_request
 	uint32_t max_width_px = 0; // aspect-preserving cap, never an upscale
 	uint32_t fps = 0;
 	uint32_t bitrate_bps = 0;
+};
+
+// What a device-side take should record, carried with a take_start command and
+// ignored by every other one.
+//
+// The same rule as recorder_capture_request applies: zero means "the headset's
+// own default", the headset owns the bounds, and the take's JSON header records
+// the request next to what the OS actually granted. A host must not assume a
+// requested camera size was honoured -- Horizon OS advertises a fixed set of
+// passthrough camera sizes and the take picks the closest one that does not
+// exceed the request.
+struct recorder_device_take_request
+{
+	bool cameras = false;
+	bool mic = false;
+	uint32_t camera_width_px = 0;  // 0 = the headset's built-in default
+	uint32_t camera_height_px = 0; // 0 = the headset's built-in default
+
+	// Clock anchor, sampled on the client just before the command is
+	// dispatched, so the take can write one record that ties Camera2's sensor
+	// timestamps to the XrTime the client stamps its streamed packets with.
+	// Zero when the client could not sample it (a take then records raw
+	// device timestamps and says so).
+	int64_t xr_time_ns = 0;
+	int64_t monotonic_ns = 0; // CLOCK_MONOTONIC at the same instant
+	int64_t boottime_ns = 0;  // CLOCK_BOOTTIME at the same instant
 };
 
 // One entry of the headset's recorder output directory.
@@ -941,6 +974,8 @@ struct recorder_control
 	recorder_command_kind command;
 	// Only read for a start command.
 	recorder_capture_request capture;
+	// Only read for a take_start command.
+	recorder_device_take_request take;
 };
 
 // Enumerate the headset's recorder output directory.
