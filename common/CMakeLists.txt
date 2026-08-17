@@ -91,10 +91,16 @@ if (WIVRN_BUILD_TEST)
     # The recorder transfer worker is client code, but it is plain POSIX on top
     # of wivrn-common, so it can be built and run from a server-side test build
     # rather than only on a headset.
+    #
+    # It only exists on the branches that carry the recorder-enabled client; on a
+    # host-only branch there is nothing to build, and asking for it by name is
+    # what stops the whole test build from configuring.
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../client/hypxr_recorder_transfer.cpp)
     FetchContent_MakeAvailable(spdlog)
     add_executable(recorder-transfer
         ${CMAKE_CURRENT_SOURCE_DIR}/../client/test/test_hypxr_recorder_transfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../client/hypxr_recorder_transfer.cpp)
     target_include_directories(recorder-transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     target_link_libraries(recorder-transfer PRIVATE wivrn-common spdlog::spdlog)
+    endif()
 endif()
