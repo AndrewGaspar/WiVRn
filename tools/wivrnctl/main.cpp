@@ -510,6 +510,7 @@ void take(const char * command, const std::string & output, uint32_t overlay_hz,
 	if (std::string_view(command) != "start" and response.frames)
 		std::cout << response.frames << " composited frames, "
 		          << response.frames_dropped << " without video" << std::endl;
+}
 
 // What the caller asked a device-side take to record. Zero size is "the
 // headset's own default"; the headset picks the closest size the OS offers that
@@ -875,19 +876,19 @@ int main(int argc, char ** argv)
 	take_command->add_subcommand("status", "Show what the current or last take did")
 	        ->callback([&]() { take("status", "", 0, ""); });
 
-	auto take_command = app.add_subcommand("take-device", "Record the headset's own sources: passthrough cameras and raw microphone");
-	take_command->require_subcommand(1);
+	auto take_device_command = app.add_subcommand("take-device", "Record the headset's own sources: passthrough cameras and raw microphone");
+	take_device_command->require_subcommand(1);
 
-	device_take_options take;
-	auto take_start = take_command->add_subcommand("start", "Start a device-side take")
-	                          ->callback([&]() { device_take("start", take); });
-	take_start->add_flag("--cameras", take.cameras, "Record both passthrough cameras (needs the headset camera permission)");
-	take_start->add_flag("--mic", take.mic, "Record the raw microphone");
-	take_start->add_option("--camera-size", take.camera_size,
-	                       "Requested camera size as WxH, for example 1280x960. The headset picks the closest size the OS offers that does not exceed it (default: the headset's own conservative default)");
-	take_command->add_subcommand("stop", "Stop the device-side take and finalize its files")
+	device_take_options device_opts;
+	auto take_device_start = take_device_command->add_subcommand("start", "Start a device-side take")
+	                                 ->callback([&]() { device_take("start", device_opts); });
+	take_device_start->add_flag("--cameras", device_opts.cameras, "Record both passthrough cameras (needs the headset camera permission)");
+	take_device_start->add_flag("--mic", device_opts.mic, "Record the raw microphone");
+	take_device_start->add_option("--camera-size", device_opts.camera_size,
+	                              "Requested camera size as WxH, for example 1280x960. The headset picks the closest size the OS offers that does not exceed it (default: the headset's own conservative default)");
+	take_device_command->add_subcommand("stop", "Stop the device-side take and finalize its files")
 	        ->callback([]() { device_take("stop"); });
-	take_command->add_subcommand("status", "Show what the device-side take is recording, and what it could not")
+	take_device_command->add_subcommand("status", "Show what the device-side take is recording, and what it could not")
 	        ->callback([]() { device_take("status"); });
 
 	std::string tab_name;
