@@ -54,6 +54,13 @@ final class HypxrCameraRecord
 		out.append("\"L\":").append(left == null ? "null" : left.renderExtrinsics());
 		out.append(",\"R\":").append(right == null ? "null" : right.renderExtrinsics());
 		out.append('}');
+		// The convention the poses above are in, named at the top level because
+		// a compositor should not have to look inside a camera to find out.
+		out.append(",\"axes\":").append(HypxrJson.string(HypxrOpenXrPose.AXES));
+		out.append(",\"extrinsics_android_raw\":{");
+		out.append("\"L\":").append(left == null ? "null" : left.renderAndroidExtrinsics());
+		out.append(",\"R\":").append(right == null ? "null" : right.renderAndroidExtrinsics());
+		out.append('}');
 		out.append(",\"timestamp_source\":").append(HypxrJson.string(timestampSource));
 		// Spelled out rather than left for a reader to infer from the name
 		// above: this single boolean is what decides whether the anchor's

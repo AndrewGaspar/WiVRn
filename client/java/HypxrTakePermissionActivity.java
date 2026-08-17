@@ -19,6 +19,7 @@ public final class HypxrTakePermissionActivity extends Activity
 {
 	private static final String TAG = "HypxrTake";
 	private boolean requested;
+	private boolean answered;
 
 	@Override
 	protected void onCreate(Bundle savedInstanceState)
@@ -60,10 +61,27 @@ public final class HypxrTakePermissionActivity extends Activity
 	{
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults);
 		Log.i(TAG, "permission activity result request=" + requestCode + " requested=" + requested);
+		answered = true;
 		// The controller re-reads the granted state rather than trusting the
 		// result array: two permissions are asked for, either grant is enough,
 		// and the OS is the authority on which one stuck.
 		HypxrDeviceTakeController.handlePermissionResult(this, requestCode);
 		finish();
+	}
+
+	@Override
+	protected void onDestroy()
+	{
+		super.onDestroy();
+		// A dialog that goes away without an answer -- the task swiped, the
+		// process killed, a recreation Android did not re-route -- must not
+		// leave a take waiting for a result that is never coming. The
+		// controller re-reads the permission itself, so an answer that did
+		// arrive is not lost by asking again here.
+		if (!answered)
+		{
+			Log.w(TAG, "permission activity destroyed without a result");
+			HypxrDeviceTakeController.handlePermissionResult(this, HypxrDeviceTakeController.PERMISSION_REQUEST);
+		}
 	}
 }

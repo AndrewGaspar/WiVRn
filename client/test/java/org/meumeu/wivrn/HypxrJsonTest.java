@@ -24,6 +24,9 @@ public class HypxrJsonTest
 	public void numbersAreWrittenWithoutTrailingNoise()
 	{
 		assertEquals("0", HypxrJson.number(0.0f));
+		// An axis flip turns a zero component into a negative zero, which is
+		// legal JSON and reads as a mistake.
+		assertEquals("0", HypxrJson.number(-0.0f));
 		assertEquals("1", HypxrJson.number(1.0f));
 		assertEquals("613.5", HypxrJson.number(613.5f));
 		assertEquals("-0.5", HypxrJson.number(-0.5f));

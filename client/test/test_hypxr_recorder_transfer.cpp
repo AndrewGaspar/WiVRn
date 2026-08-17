@@ -328,6 +328,26 @@ int main()
 		assert(finished.digest_valid);
 	}
 
+	// Cancelling a resumed transfer while it is still skipping to the offset.
+	// That path answers from inside the loop that also checks the cancel flag,
+	// and answering retires the transfer, which needs the same mutex the check
+	// holds: getting that wrong is a self-deadlock in the worker, and a worker
+	// that never returns hangs shutdown() and with it the whole disconnect.
+	// Repeated because the interesting interleaving is a race, and a hang here
+	// is the failure.
+	for (int attempt = 0; attempt < 8; ++attempt)
+	{
+		const uint64_t request_id = 60 + uint64_t(attempt);
+		transfer.pull({.request_id = request_id,
+		               .name = recording,
+		               .offset = content.size() - 1024,
+		               .chunk_size = 4096,
+		               .chunk_interval_ms = 0});
+		transfer.cancel(request_id);
+		auto cancelled = packets.wait_for<from_headset::recorder_transfer_end>(request_id);
+		assert(cancelled.result == recorder_result::ok or cancelled.result == recorder_result::rejected);
+	}
+
 	transfer.shutdown();
 	std::filesystem::remove_all(directory);
 	std::printf("recorder transfer tests passed\n");

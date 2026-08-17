@@ -45,6 +45,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -71,10 +72,22 @@ public final class HypxrDeviceTakeService extends Service
 	private static final String CHANNEL = "hypxr-take";
 	private static final int NOTIFICATION_ID = 0x4853;
 
+	// A stopped service can be handed another ACTION_BEGIN before Android has
+	// destroyed it -- stopSelf() is a request, not an event -- so the per-take
+	// state is resettable rather than final. A take that leaves this instance
+	// wedged would wedge the whole subsystem for the life of the process.
 	private final AtomicBoolean stopping = new AtomicBoolean();
-	private final HypxrOnce finishGate = new HypxrOnce();
-	private final List<CameraStream> streams = new ArrayList<>();
-	private final List<String> notes = new ArrayList<>();
+	private volatile HypxrOnce finishGate = new HypxrOnce();
+	private volatile boolean finished;
+	private final List<CameraStream> streams = new CopyOnWriteArrayList<>();
+	// Written by the camera thread, both drain threads and the finish thread,
+	// and iterated by the finish thread while the others may still be running.
+	private final List<String> notes = new CopyOnWriteArrayList<>();
+
+	// The camera record has one writer at a time and it is not the service
+	// monitor: finish() waits on threads that write records, so sharing a lock
+	// with them would deadlock every stop.
+	private final Object recordLock = new Object();
 
 	private HandlerThread cameraThread;
 	private Handler cameraHandler;
@@ -125,7 +138,15 @@ public final class HypxrDeviceTakeService extends Service
 	private void begin(Intent intent) throws IOException
 	{
 		if (files != null)
-			throw new IllegalStateException("take already active");
+		{
+			if (!finished)
+				throw new IllegalStateException("take already active");
+			// The previous take finished but Android has not torn this instance
+			// down yet; a new start cancels the pending stopSelf and lands
+			// here. Begin again rather than failing a take the host was told
+			// had started.
+			resetForNewTake();
+		}
 
 		HypxrTakeRequest request = HypxrTakeExtras.requestFromIntent(intent);
 		anchor = HypxrTakeExtras.anchorFromIntent(intent);
@@ -170,6 +191,23 @@ public final class HypxrDeviceTakeService extends Service
 		writeStatus(this, HypxrDeviceTakeController.STATE);
 		startForeground(NOTIFICATION_ID, notification(describe()));
 		Log.i(TAG, "take started: " + files.id + " " + describe());
+	}
+
+	private void resetForNewTake()
+	{
+		streams.clear();
+		notes.clear();
+		files = null;
+		settings = null;
+		anchor = HypxrClockAnchor.NONE;
+		record = null;
+		timestampSource = "unavailable";
+		timestampIsBoottime = false;
+		startedAtMs = 0;
+		stopReason = "user";
+		finishGate = new HypxrOnce();
+		finished = false;
+		stopping.set(false);
 	}
 
 	private String describe()
@@ -307,11 +345,11 @@ public final class HypxrDeviceTakeService extends Service
 		/** Which sensor frame each encoded frame is. */
 		final HypxrFramePairing pairing;
 
-		private CameraDevice device;
-		private CameraCaptureSession session;
-		private boolean muxerStarted;
-		private int trackIndex = -1;
-		private long encodedSamples;
+		private volatile CameraDevice device;
+		private volatile CameraCaptureSession session;
+		private volatile boolean muxerStarted;
+		private volatile int trackIndex = -1;
+		private volatile long encodedSamples;
 
 		CameraStream(String eye, HypxrPassthroughCameras.Candidate candidate, CameraManager manager) throws Exception
 		{
@@ -363,7 +401,7 @@ public final class HypxrDeviceTakeService extends Service
 			}
 			catch (Exception e)
 			{
-				release(newCodec, newSurface, newMuxer);
+				releaseEncoder(newCodec, newSurface, newMuxer);
 				throw e;
 			}
 
@@ -373,43 +411,6 @@ public final class HypxrDeviceTakeService extends Service
 
 			drainThread = new Thread(this::drain, "hypxr-take-drain-" + eye);
 			drainThread.start();
-		}
-
-		private static void release(MediaCodec codec, Surface surface, MediaMuxer muxer)
-		{
-			if (codec != null)
-			{
-				try
-				{
-					codec.release();
-				}
-				catch (RuntimeException e)
-				{
-					Log.w(TAG, "codec release failed during setup", e);
-				}
-			}
-			if (surface != null)
-			{
-				try
-				{
-					surface.release();
-				}
-				catch (RuntimeException e)
-				{
-					Log.w(TAG, "surface release failed during setup", e);
-				}
-			}
-			if (muxer != null)
-			{
-				try
-				{
-					muxer.release();
-				}
-				catch (RuntimeException e)
-				{
-					Log.w(TAG, "muxer release failed during setup", e);
-				}
-			}
 		}
 
 		private void readCalibration(CameraCharacteristics characteristics)
@@ -451,6 +452,7 @@ public final class HypxrDeviceTakeService extends Service
 			Integer orientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
 			if (orientation != null)
 				calibration.sensorOrientation = orientation;
+
 			if (calibration.intrinsics == null)
 				calibration.notes.add("camera published no LENS_INTRINSIC_CALIBRATION");
 			if (calibration.poseTranslation == null || calibration.poseRotation == null)
@@ -614,6 +616,16 @@ public final class HypxrDeviceTakeService extends Service
 				if (timestamp == null)
 					return;
 				Long exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+				// Readout time is a capture *result*, not a characteristic, so
+				// it can only be had from a frame. Taken once: v1 does nothing
+				// with it, and rolling-shutter correction is impossible later
+				// without it.
+				if (calibration.rollingShutterSkewNs < 0)
+				{
+					Long skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+					if (skew != null)
+						calibration.rollingShutterSkewNs = skew;
+				}
 				// The record is written when the frame comes out of the
 				// encoder, not when it went in: a capture whose buffer the
 				// encoder never consumed has no video frame to be the n-th of.
@@ -624,10 +636,19 @@ public final class HypxrDeviceTakeService extends Service
 		private void drain()
 		{
 			MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+			long deadlineMs = Long.MAX_VALUE;
 			try
 			{
 				while (true)
 				{
+					// The escape hatch is a deadline, not the first idle poll:
+					// an encoder that was given input still has frames to emit
+					// after end-of-stream is signalled, and leaving before it
+					// says so truncates the video by however much was in
+					// flight. A codec that never got input never emits
+					// end-of-stream at all, which is what the deadline is for.
+					if (drained.get() && deadlineMs == Long.MAX_VALUE)
+						deadlineMs = SystemClock.elapsedRealtime() + 4000;
 					int index = codec.dequeueOutputBuffer(info, 10_000);
 					if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
 					{
@@ -654,8 +675,11 @@ public final class HypxrDeviceTakeService extends Service
 						if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
 							break;
 					}
-					else if (stopping.get() && drained.get())
+					else if (SystemClock.elapsedRealtime() > deadlineMs)
+					{
+						calibration.notes.add("encoder did not finish within 4 seconds of end-of-stream");
 						break;
+					}
 				}
 			}
 			catch (Exception e)
@@ -789,6 +813,44 @@ public final class HypxrDeviceTakeService extends Service
 		}
 	}
 
+	private static void releaseEncoder(MediaCodec codec, Surface surface, MediaMuxer muxer)
+	{
+		if (codec != null)
+		{
+			try
+			{
+				codec.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "codec release failed during setup", e);
+			}
+		}
+		if (surface != null)
+		{
+			try
+			{
+				surface.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "surface release failed during setup", e);
+			}
+		}
+		if (muxer != null)
+		{
+			try
+			{
+				muxer.release();
+			}
+			catch (RuntimeException e)
+			{
+				Log.w(TAG, "muxer release failed during setup", e);
+			}
+		}
+	}
+
+
 	private static int[] rect(Rect value)
 	{
 		return value == null ? null : new int[]{value.left, value.top, value.right, value.bottom};
@@ -912,10 +974,20 @@ public final class HypxrDeviceTakeService extends Service
 	 * both cameras share, and each camera's drain thread -- and one interleaved
 	 * write would corrupt a line and with it the whole ordinal rule.
 	 */
-	private synchronized void appendFrames(String eye, List<HypxrFramePairing.Record> records)
+	private void appendFrames(String eye, List<HypxrFramePairing.Record> records)
+	{
+		if (records.isEmpty())
+			return;
+		synchronized (recordLock)
+		{
+			appendLocked(eye, records);
+		}
+	}
+
+	private void appendLocked(String eye, List<HypxrFramePairing.Record> records)
 	{
 		BufferedWriter writer = record;
-		if (writer == null || records.isEmpty())
+		if (writer == null)
 			return;
 		try
 		{
@@ -952,7 +1024,7 @@ public final class HypxrDeviceTakeService extends Service
 		new Thread(() -> finish(null), "hypxr-take-finish").start();
 	}
 
-	private synchronized void finish(Exception failure)
+	private void finish(Exception failure)
 	{
 		if (!finishGate.enter())
 			return;
@@ -1019,11 +1091,20 @@ public final class HypxrDeviceTakeService extends Service
 			HypxrDeviceTakeController.STATE.failed(detail, files == null ? null : files.id);
 		writeStatus(this, HypxrDeviceTakeController.STATE);
 		Log.i(TAG, detail);
+		finished = true;
 		stopForeground(true);
 		stopSelf();
 	}
 
 	private void closeRecord()
+	{
+		synchronized (recordLock)
+		{
+			closeRecordLocked();
+		}
+	}
+
+	private void closeRecordLocked()
 	{
 		BufferedWriter writer = record;
 		record = null;
@@ -1096,7 +1177,10 @@ public final class HypxrDeviceTakeService extends Service
 		else
 			Log.e(TAG, message, error);
 		stopping.set(true);
-		finish(error == null ? new IOException(message) : error);
+		final Exception failure = error == null ? new IOException(message) : error;
+		// Off the main thread for the same reason a stop is: finishing can wait
+		// on encoder threads, and this is the thread Android watches.
+		new Thread(() -> finish(failure), "hypxr-take-fail").start();
 	}
 
 	@Override

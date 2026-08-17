@@ -54,6 +54,13 @@ struct mic_state
 	// Read on the audio callback thread before anything else
 	std::atomic<bool> running{false};
 
+	// Serialises start against stop. They are called from the network thread
+	// and from the stream scene's destructor, which runs before that thread is
+	// joined, so they really can overlap -- and a start that landed in the
+	// middle of a stop would move-assign over a still-joinable std::thread,
+	// which is std::terminate, not a bug report.
+	std::mutex lifecycle;
+
 	std::mutex mutex;
 	std::condition_variable cv;
 	std::thread worker;
@@ -235,8 +242,9 @@ std::string hypxr_take_mic::start(const std::string & directory,
                                   int64_t boottime_ns)
 {
 	auto & self = state();
+	std::lock_guard lifecycle(self.lifecycle);
 	std::lock_guard lock(self.mutex);
-	if (self.running.load(std::memory_order_relaxed))
+	if (self.running.load(std::memory_order_relaxed) or self.worker.joinable())
 		return "a take microphone track is already running";
 	if (directory.empty() or take_id.empty())
 		return "the take has no output directory";
@@ -284,6 +292,11 @@ hypxr_take_mic::status hypxr_take_mic::stop()
 {
 	auto & self = state();
 	status result;
+
+	// Held for the whole of the stop, so that a start cannot begin -- and
+	// overwrite the fd, the paths and the worker handle -- between clearing
+	// the flag and joining the thread.
+	std::lock_guard lifecycle(self.lifecycle);
 
 	if (not self.running.exchange(false, std::memory_order_acq_rel))
 	{

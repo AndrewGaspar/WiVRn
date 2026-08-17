@@ -97,7 +97,14 @@ final class HypxrDeviceTakeController
 	{
 		HypxrRecorderStateMachine.State current = STATE.state();
 		if (current != HypxrRecorderStateMachine.State.IDLE)
-			return current != HypxrRecorderStateMachine.State.STOPPING;
+		{
+			// Refused, not reported as started. Answering "ok" here would hand
+			// the caller the *running* take's id, and the client would then
+			// open a microphone track named after a take it did not start and
+			// whose record says it has no microphone.
+			STATE.setDetail("a take is already " + current.name().toLowerCase());
+			return false;
+		}
 		if (!request.cameras && !request.mic)
 		{
 			STATE.failed("a take must record at least one of the cameras and the microphone", null);

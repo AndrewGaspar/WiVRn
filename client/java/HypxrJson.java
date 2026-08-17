@@ -56,6 +56,10 @@ final class HypxrJson
 	{
 		if (Float.isNaN(value) || Float.isInfinite(value))
 			return "null";
+		// Negative zero is legal JSON and reads as a mistake. An axis flip of a
+		// zero component produces one on almost every take.
+		if (value == 0.0f)
+			return "0";
 		return trim(String.format(Locale.ROOT, "%.9g", value));
 	}
 

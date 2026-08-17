@@ -555,7 +555,11 @@ The camera record's first line is the header:
                     "pre_correction_active_array":[…],"active_array":[…],
                     "requested_size":[…],"effective_size":[…],"notes":[…]},"R":{…}},
  "extrinsics_head_to_camera":{"L":{"pos":[x,y,z],"quat":[x,y,z,w],
-                                   "quat_order":"xyzw","reference":"…"},"R":{…}},
+                                   "quat_order":"xyzw","axes":"openxr",
+                                   "reference":"…"},"R":{…}},
+ "axes":"openxr",
+ "extrinsics_android_raw":{"L":{"lens_pose_translation":[…],"lens_pose_rotation":[…],
+                                "axes":"android_sensor","lens_pose_reference":"…"},"R":{…}},
  "timestamp_source":"REALTIME|UNKNOWN|unavailable",
  "t_device_ns_domain":"CLOCK_BOOTTIME|CLOCK_MONOTONIC",
  "clock_anchor":{"xr_time_ns":…,"monotonic_ns":…,"boottime_ns":…,"valid":true},
@@ -611,6 +615,38 @@ carries `frame_counts` per camera — captured, encoded, dropped, unmatched — 
 a reader can check the arithmetic before trusting a take. The pairing itself is
 a pure class with tests covering dropped frames, a rebased timebase, a take that
 ends mid-flight, and jitter within half a frame interval.
+
+### The axes question, and why the raw numbers are kept too
+
+`extrinsics_head_to_camera` is in **OpenXR conventions** — right-handed, +X
+right, +Y up, **−Z forward**, quaternion ordered `(x, y, z, w)` — because that
+is what the offline compositor works in. Camera2 is not, and handing over
+Android's numbers under an OpenXR name would produce a composite that is wrong
+by a half-turn and looks nearly right, which is the worst kind of wrong.
+
+What Android gives, and what the take does with it:
+
+- `LENS_POSE_TRANSLATION` is the lens optical centre in metres in the Android
+  *sensor* frame, which is right-handed with +X right, +Y up, +Z toward the
+  viewer — the same axis directions OpenXR uses. It passes through unchanged.
+- `LENS_POSE_ROTATION` relates that frame to a camera-aligned frame whose +Z
+  runs along the optical axis. AOSP's own use of it (`p' = R(q)ᵀ · (p − t)`)
+  makes `R(q)` the camera's orientation in the sensor frame. OpenXR's camera
+  looks down −Z, so the conversion is a half-turn about X applied on the camera
+  side, `R(q) · Rx(180°)`, which in quaternions is `(x,y,z,w) → (w,z,−y,−x)`.
+
+Two links in that chain are documented rather than verified on a Quest: whether
+Horizon OS really reports its lens poses in the Android sensor frame (its
+`LENS_POSE_REFERENCE` is published nowhere), and whether Meta's "relative to the
+centre of the HMD" is the origin OpenXR's VIEW space uses. So every take also
+records the untouched Camera2 arrays under `extrinsics_android_raw`, tagged
+`"axes":"android_sensor"`. A conversion that turns out to be wrong can then be
+re-derived against old takes instead of invalidating them.
+
+The conversion is a pure class with tests that check what it does to vectors —
+an unrotated camera ends up facing where OpenXR's forward points, a yaw stays a
+yaw, the quaternion stays unit-norm, and a known rotation round-trips — rather
+than tests that restate its own algebra.
 
 ### The clock question, and how it is answered
 
@@ -770,6 +806,20 @@ channels can come up flipped until the device is rebooted.
 - **A take with no cameras still writes its header.** The clock anchor and the
   take's identity are what the microphone track and the offline compositor both
   need, and a take nobody can place in time is not worth having.
+- **`rolling_shutter_skew_ns` is recorded and unused.** Rolling-shutter
+  correction is a v2 compositor concern, and it is impossible without the
+  sensor's readout time — which is a capture *result* on Android, not a
+  characteristic, so it is taken from the first frame that carries one. Costing
+  nothing to record and being unrecoverable afterwards is the whole argument.
+- **There is deliberately no device-side pose track.** An IMU-rate head pose
+  track is what rolling-shutter correction eventually needs, and it already
+  exists: the client's tracking thread locates the head several times per
+  display frame and streams every sample to the host as
+  `from_headset::tracking`, stamped in the same XrTime the take uses. Recording
+  it a second time on the headset would duplicate data the host already has,
+  add a third writer to a process that is encoding two video streams, and
+  create two versions of the same track that could disagree. It belongs in the
+  host half of the bundle, at the rate the client already sends.
 
 ### ATTENDED CHECKLIST: device-side take
 
@@ -790,6 +840,8 @@ needs v74 (v76 for the raw Camera2 path this take uses) and passthrough enabled.
 | 7 | Cadence | count lines per camera and divide by the take's length | close to the requested 30 fps | Well below it: the camera did not sustain the rate under encode load. Note the number; it is the budget answer. |
 | 8 | Intrinsics present | `jq '.intrinsics.L \| {fx,fy,cx,cy,distortion,pre_correction_active_array}' <first line>` | `fx`/`fy`/`cx`/`cy` non-null, array rectangle present | `null` intrinsics mean the offline compositor cannot project this take; record it, it is a documented unknown. |
 | 9 | Extrinsics and reference | `jq '.extrinsics_head_to_camera, .timestamp_source, .t_device_ns_domain'` | `pos`/`quat` non-null, and **write down `reference` and `timestamp_source`** | These two values are the entire clock/pose contract and nobody has published them for a Quest. This row is the point of the run. |
+| 9a | Extrinsics sanity | with the headset still, point a camera at a target whose position in the room is known; project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | the projection lands on the target | This is the only check that can catch a wrong axis convention, and the conversion from Android's frame to OpenXR's rests on two undocumented links. A half-turn error looks plausible until composited. If it fails, `extrinsics_android_raw` has the untouched numbers to re-derive from. |
+| 9b | Readout time | `jq '.intrinsics.L.rolling_shutter_skew_ns'` | a positive number, or `-1` with a note | Not used by v1. Unrecoverable afterwards, which is why it is recorded now. |
 | 10 | Clock sanity | compare `clock_anchor.boottime_ns - clock_anchor.monotonic_ns` against the headset's uptime-minus-awake | a plausible suspend gap | A gap of zero on a headset that has slept means one of the readings is not the clock it claims to be. |
 | 11 | PTS offset measured | `jq '.video_pts_offset_ns, .video_pts_equals_t_device_ns' <first line>` | an offset of 0 for a `CLOCK_MONOTONIC` camera, and a large constant one for a `REALTIME` camera | This is the number that says whether Android rebased the encoder's timebase, which nobody has published for a Quest. Either answer is fine — the join is ordinal — but write it down. |
 | 11a | Dropped frames | `jq -c 'select(.dropped)' hypxrtake-*-cameras.jsonl \| wc -l` | ideally 0; whatever it is, it is the encoder's real headroom at this size | A nonzero count is not corruption — those frames are marked and skipped — but it is the budget number for row 13. |
@@ -1037,6 +1089,9 @@ What host-side and JVM work does establish:
   independently: dropped frames, a rebased container timebase, a take that ends
   with frames still in flight, an encoded frame with no capture result, and a
   bounded backlog;
+- the Android-to-OpenXR axis conversion is covered by what it does to vectors —
+  an unrotated camera faces where OpenXR's forward points, a yaw stays a yaw,
+  the quaternion stays unit-norm, and a known rotation round-trips;
 - the server, `wivrnctl` and the recorder-enabled APK build, and the new
   options parse.
 
@@ -1049,6 +1104,10 @@ What only a headset can settle — in the order it would hurt to learn late:
 2. **`SENSOR_INFO_TIMESTAMP_SOURCE` and `LENS_POSE_REFERENCE`.** These two
    values are the whole clock-and-pose contract for offline composition and
    nobody has published either for a Quest. Rows 9 and 10; write them down.
+2a. **Whether the Android-to-OpenXR axis conversion is right.** Row 9a projects
+   a known target through it. The conversion rests on two documented-but-
+   unverified links, and a half-turn error is invisible until the footage is
+   watched; `extrinsics_android_raw` is what makes a wrong answer recoverable.
 3. **Whether the vendor position metadata reads back**, and if not, whether the
    lens-pose fallback puts L and R on the right sides. Row 8's notes say which
    path was taken.

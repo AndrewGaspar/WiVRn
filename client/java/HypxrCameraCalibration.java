@@ -1,7 +1,7 @@
 package org.meumeu.wivrn;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Everything Camera2 will say about one passthrough camera, kept exactly as it
@@ -48,6 +48,15 @@ final class HypxrCameraCalibration
 	/** SENSOR_INFO_ACTIVE_ARRAY_SIZE, recorded because the two can differ. */
 	int[] activeArray;
 	int sensorOrientation = HypxrRecorderSidecar.UNKNOWN;
+	/**
+	 * SENSOR_ROLLING_SHUTTER_SKEW: how long the sensor takes to read out a
+	 * frame, in nanoseconds, or -1 when the camera does not report it. It is a
+	 * capture result rather than a characteristic, so it is taken from the
+	 * first frame that carries one. v1 does nothing with it; rolling-shutter
+	 * correction cannot be done at all without it, and a take that did not
+	 * record it can never be corrected later.
+	 */
+	long rollingShutterSkewNs = -1;
 	/** What Meta's vendor metadata said, when it could be read. */
 	String cameraSource;
 	String position;
@@ -57,7 +66,9 @@ final class HypxrCameraCalibration
 	int effectiveWidth;
 	int effectiveHeight;
 
-	final List<String> notes = new ArrayList<>();
+	// Written by the camera thread and this camera's drain thread while the
+	// finish thread may already be rendering the header from it.
+	final List<String> notes = new CopyOnWriteArrayList<>();
 
 	HypxrCameraCalibration(String eye, String cameraId)
 	{
@@ -83,6 +94,7 @@ final class HypxrCameraCalibration
 		out.append(",\"pre_correction_active_array\":").append(HypxrJson.ints(preCorrectionActiveArray));
 		out.append(",\"active_array\":").append(HypxrJson.ints(activeArray));
 		out.append(",\"sensor_orientation\":").append(sensorOrientation);
+		out.append(",\"rolling_shutter_skew_ns\":").append(rollingShutterSkewNs);
 		out.append(",\"requested_size\":[").append(requestedWidth).append(',').append(requestedHeight).append(']');
 		out.append(",\"effective_size\":[").append(effectiveWidth).append(',').append(effectiveHeight).append(']');
 		out.append(",\"notes\":").append(HypxrJson.strings(notes));
@@ -90,12 +102,35 @@ final class HypxrCameraCalibration
 		return out.toString();
 	}
 
+	/**
+	 * The head-to-camera pose in OpenXR axes, which is what the offline
+	 * compositor works in. The conversion and the reasons it is not a no-op are
+	 * in {@link HypxrOpenXrPose}.
+	 */
 	String renderExtrinsics()
 	{
-		return "{\"pos\":" + HypxrJson.floats(poseTranslation) +
-			",\"quat\":" + HypxrJson.floats(poseRotation) +
+		return "{\"pos\":" + HypxrJson.floats(HypxrOpenXrPose.translation(poseTranslation)) +
+			",\"quat\":" + HypxrJson.floats(HypxrOpenXrPose.rotation(poseRotation)) +
 			",\"quat_order\":\"xyzw\"" +
+			",\"axes\":" + HypxrJson.string(HypxrOpenXrPose.AXES) +
 			",\"reference\":" + HypxrJson.string(poseReference) + "}";
+	}
+
+	/**
+	 * What Camera2 actually said, untouched.
+	 *
+	 * Recorded next to the converted pose because two links in that conversion
+	 * are documented rather than verified on a Quest. If the conversion turns
+	 * out to be wrong, a take with these numbers can be re-derived; a take
+	 * without them cannot.
+	 */
+	String renderAndroidExtrinsics()
+	{
+		return "{\"lens_pose_translation\":" + HypxrJson.floats(poseTranslation) +
+			",\"lens_pose_rotation\":" + HypxrJson.floats(poseRotation) +
+			",\"quat_order\":\"xyzw\"" +
+			",\"axes\":\"android_sensor\"" +
+			",\"lens_pose_reference\":" + HypxrJson.string(poseReference) + "}";
 	}
 
 	private static String component(float[] values, int index)

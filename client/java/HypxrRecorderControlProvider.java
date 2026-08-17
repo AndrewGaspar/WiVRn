@@ -75,6 +75,21 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 
 	private Bundle take(String method, Bundle extras)
 	{
+		try
+		{
+			return takeCommand(method, extras);
+		}
+		catch (RuntimeException e)
+		{
+			// Answered from the take's own state machine. The outer handler
+			// would have described the MediaProjection recorder instead, which
+			// is a different subsystem with a different output name.
+			return response(RESULT_INTERNAL_ERROR, e.toString(), HypxrDeviceTakeController.STATE.snapshot());
+		}
+	}
+
+	private Bundle takeCommand(String method, Bundle extras)
+	{
 		if (METHOD_TAKE_START.equals(method))
 		{
 			boolean started = HypxrDeviceTakeController.startFromControl(getContext(),

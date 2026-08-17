@@ -357,20 +357,31 @@ void hypxr_recorder_transfer::serve_list(uint64_t request_id)
 	}
 
 	list_directory(dir, "", listing);
-	::closedir(dir);
 
 	// A device-side take writes its per-camera videos one level down. That is
 	// the only nesting there is, and it is entered by its literal name so no
 	// other directory can be enumerated through this path.
+	//
+	// Opened relative to the directory already held, with O_NOFOLLOW, so a
+	// symbolic link planted where "cameras" should be cannot get even its names
+	// and sizes enumerated -- the same rule the pull path applies to the file.
 	if (listing.entries.size() < max_listed_entries)
 	{
-		std::string camera_path = directory + "/" + std::string(camera_subdirectory.substr(0, camera_subdirectory.size() - 1));
-		if (DIR * cameras = ::opendir(camera_path.c_str()))
+		const int camera_fd = ::openat(::dirfd(dir),
+		                               std::string(camera_subdirectory.substr(0, camera_subdirectory.size() - 1)).c_str(),
+		                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (camera_fd >= 0)
 		{
-			list_directory(cameras, camera_subdirectory, listing);
-			::closedir(cameras);
+			if (DIR * cameras = ::fdopendir(camera_fd))
+			{
+				list_directory(cameras, camera_subdirectory, listing);
+				::closedir(cameras);
+			}
+			else
+				::close(camera_fd);
 		}
 	}
+	::closedir(dir);
 
 	std::ranges::sort(listing.entries, [](const recorder_entry & a, const recorder_entry & b) {
 		if (a.modified_s != b.modified_s)
@@ -500,13 +511,17 @@ void hypxr_recorder_transfer::serve_pull(const pull_job & job)
 			position += uint64_t(got);
 
 			serve_pending_lists();
+			bool cancelled = false;
 			{
 				std::lock_guard lock(mutex);
-				if (stopping or cancel_active)
-				{
-					send_end(job.request_id, recorder_result::rejected, "transfer cancelled", size);
-					return;
-				}
+				cancelled = stopping or cancel_active;
+			}
+			// Answered outside the lock: send_end retires the transfer, which
+			// needs the same mutex, and this is a plain std::mutex.
+			if (cancelled)
+			{
+				send_end(job.request_id, recorder_result::rejected, "transfer cancelled", size);
+				return;
 			}
 		}
 
