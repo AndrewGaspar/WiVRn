@@ -98,13 +98,17 @@ if (WIVRN_BUILD_TEST)
     target_include_directories(recorder-transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
     target_link_libraries(recorder-transfer PRIVATE wivrn-common spdlog::spdlog)
 
+    # The take's WAV header is header-only arithmetic with no Android in it, so
+    # it is checked here rather than on a headset.
+    add_executable(take-wav ${CMAKE_CURRENT_SOURCE_DIR}/../client/test/test_hypxr_take_wav.cpp)
+    target_include_directories(take-wav PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
 
     # Every one of these tests is written with assert(). A release-flavoured
-    # build defines NDEBUG, which compiles the assertions away and leaves four
+    # build defines NDEBUG, which compiles the assertions away and leaves
     # programs that print "passed" without having checked anything -- which is
     # exactly what they did until this line was added. Keep assertions on
     # whatever the build type is.
-    foreach(target recorder-packets recorder-names recorder-transfer)
+    foreach(target recorder-packets recorder-names recorder-transfer take-wav)
         target_compile_options(${target} PRIVATE -UNDEBUG)
     endforeach()
 endif()

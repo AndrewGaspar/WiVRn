@@ -20,6 +20,7 @@
 #include "audio.h"
 
 #include "application.h"
+#include "hypxr_take_mic.h"
 #include "utils/named_thread.h"
 #include "wivrn_client.h"
 #include "xr/instance.h"
@@ -176,10 +177,24 @@ int32_t wivrn::android::audio::microphone_data_cb(AAudioStream * stream, void * 
 		self->mic_has_signal.store(true, std::memory_order_relaxed);
 #endif
 
+	const XrTime timestamp = self->instance.now();
+
+	// The device-side take's microphone track, when one is running. It is a tee
+	// and not a second capture: this is the only place the raw PCM and the
+	// XrTime that stamps it exist together, and the call is a relaxed atomic
+	// load when no take is recording. It must happen before send_control, which
+	// encrypts the buffer in place.
+	if (hypxr_take_mic::active())
+		hypxr_take_mic::push(data_copy.data(),
+		                     data_copy.size(),
+		                     AAudioStream_getSampleRate(stream),
+		                     AAudioStream_getChannelCount(stream),
+		                     int64_t(timestamp));
+
 	try
 	{
 		self->session.send_control(wivrn::audio_data{
-		        .timestamp = self->instance.now(),
+		        .timestamp = timestamp,
 		        .payload = std::span(data_copy),
 		});
 	}

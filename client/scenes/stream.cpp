@@ -32,6 +32,7 @@
 #include "application.h"
 #ifdef __ANDROID__
 #include "android/hypxr_recorder_control.h"
+#include "hypxr_take_mic.h"
 #endif
 #include "audio/audio.h"
 #include "boost/pfr/core.hpp"
@@ -561,6 +562,14 @@ scenes::stream::~stream()
 	// sends on the control socket.
 	if (recorder_transfer)
 		recorder_transfer->shutdown();
+
+#ifdef __ANDROID__
+	// A take that outlives its session would never see another sample, so its
+	// WAV would stay a ".partial" nobody could pull. Finish it here instead;
+	// the camera half is a foreground service and stops on its own terms.
+	if (hypxr_take_mic::active())
+		hypxr_take_mic::stop();
+#endif
 
 	if (tracking_thread && tracking_thread->joinable())
 		tracking_thread->join();
