@@ -69,7 +69,7 @@ tested.
   "take_id": "hypxrtake-20260817-101112-007",
   "host": {"git_desc": "v26.6.2", "protocol_version_hex": "0x593b34ecc1a02b60", "tree_commit": "38a8cdfe"},
   "sources": {"overlay": true, "app_audio": true, "cameras": false, "mic": false},
-  "overlay": {"width": 2064, "height": 2208, "format": "rgba", "encoder": "ffv1", "target_hz": 45, "eye_count": 2},
+  "overlay": {"width": 2064, "height": 2208, "format": "rgba", "alpha": "premultiplied", "encoder": "ffv1", "target_hz": 45, "eye_count": 2},
   "notes": []
 }
 ```
@@ -85,9 +85,14 @@ One object per **composited** frame, one line each, in order:
 
 ```json
 {"t_host_ns":123456789012345,"frame":42,
+ "head":{"pos":[0,1.62,-0.25],"quat":[0,0.3826834,0,0.9238795]},
  "eyes":[{"pose":{"pos":[-0.032,1.6,0],"quat":[0,0,0,1]},"fov":{"l":-0.9,"r":0.9,"u":0.85,"d":-0.95}},
          {"pose":{"pos":[0.032,1.6,0],"quat":[0,0,0,1]},"fov":{"l":-0.9,"r":0.9,"u":0.85,"d":-0.95}}],
- "stage_correction":null,"blend_mode":"alpha"}
+ "stage_correction":null,"blend_mode":"alpha",
+ "quads":[{"index":0,"name":null,
+           "pose":{"pos":[-0.6,0,-1.4],"quat":[0,0,0,1]},"size":[1.2,0.675],
+           "visibility":"both","view_space":false,
+           "swapchain":1,"image":2,"array_layer":0,"rect":[0,0,1920,1080]}]}
 ```
 
 - `t_host_ns` — host `CLOCK_MONOTONIC` (`os_monotonic_get_ns()`), the same clock
@@ -99,9 +104,54 @@ One object per **composited** frame, one line each, in order:
   into. Quaternion order is `x, y, z, w` (OpenXR order). Fov angles are radians.
 - `stage_correction` — the accumulated `wivrn_session::stage_correction` as a
   pose, or `null` when the runtime has never moved STAGE under this session.
-  Recorded even though the correction is ingress-only, because the compositor
-  needs the tracking-origin story, not just the poses.
+
+  > **Ruling, pinned here so it is not re-derived: this value is informational.
+  > Do not apply it to anything in the bundle.** Post-`38a8cdfe` the correction
+  > is ingress-only — it is applied by parking the WiVRn tracking origin, which
+  > every streamed device hangs off, so every pose downstream of it, including
+  > the `head` and `eyes` poses in this record, is *already* in the corrected
+  > frame. There is deliberately no egress half; rotating the stamped poses by
+  > this value on the way out was the periphery-clip bug that `38a8cdfe` fixed.
+  > It is recorded because the compositor needs the tracking-origin story — how
+  > many times the runtime moved STAGE, when, and by how much — not because
+  > anything is left to be applied.
+
+- `head` — the head pose, in the same tracking space as the eye poses, sampled
+  for the same frame from the same source the squash path uses
+  (`wivrn_hmd::get_view_poses()`'s head relation). Recorded rather than
+  approximated as the eye midpoint: the midpoint is off by the eye-relation
+  offset, and every quad pose in the record hangs off this pose.
 - `blend_mode` — `"alpha"` or `"opaque"`.
+- `quads` — every quad composition layer this frame composited, in submission
+  order, back to front. Always present; empty on the fast path, where the frame
+  is a single projection layer and there is nothing to re-render. This is the
+  Grade B record (research 27 §S2): content plus placement, so the offline
+  compositor can eventually re-render the layers itself at any resolution
+  instead of reprojecting the matte they were baked into. Per quad:
+  - `index` — position in the frame's layer list. This is the composition
+    order and nothing else in the bundle carries it.
+  - `name` — always `null` today. Nothing in an OpenXR composition layer or
+    swapchain names it: there is no debug name, no application-supplied string
+    and no output tag reaching the compositor. The field exists so readers can
+    be written against it now rather than against its absence.
+  - `pose` — **head-relative** (see the spaces section below).
+  - `size` — width and height in metres.
+  - `visibility` — `"both"`, `"left"`, `"right"` or `"none"`.
+  - `view_space` — `true` when the layer is locked to the head (the
+    application submitted it in `XR_REFERENCE_SPACE_TYPE_VIEW`) and its pose
+    is meant to stay head-relative. `false` when the head-relative pose is an
+    artefact of submission and gets re-anchored to the head's live pose at
+    composite time. Getting this backwards leaves a layer glued to the viewer
+    that should be nailed to the room, or the reverse.
+  - `swapchain`, `image`, `array_layer`, `rect` — which pixels the frame drew
+    from. `swapchain` is a small id assigned in order of first appearance
+    within the take; OpenXR swapchains carry no identity of their own, so one
+    is invented from the compositor-side object's address. It is stable for as
+    long as the application keeps the swapchain alive, and *not* stable across
+    a reconnect. `rect` is `[x, y, width, height]` in texels.
+
+  Recording every quad every frame costs a few hundred bytes per frame against
+  gigabytes per minute of RGBA, which is why it is unconditional.
 - `"dropped": true` appears **only** on frames whose pixels are not in the
   video. That is the one field the offline compositor must branch on:
 
@@ -113,6 +163,41 @@ A frame carries `dropped` for either of two reasons — decimation to
 `--overlay-hz`, or no free readback slot — and the manifest note gives the
 totals. From the compositor's point of view they are the same thing: this frame
 has no pixels.
+
+#### Spaces — read this before using any pose
+
+There are **two** spaces in a telemetry record, and mixing them up is the kind
+of mistake that produces a composite which looks almost right.
+
+| Field | Space |
+|---|---|
+| `head` | the client's `XR_REFERENCE_SPACE_TYPE_STAGE` — the WiVRn tracking origin |
+| `eyes[].pose` | the same STAGE space |
+| `quads[].pose` | **head-relative** |
+| `stage_correction` | informational only; see above |
+
+`head` and `eyes` are in the space the client reprojects into:
+`client/scenes/stream.cpp` submits the streamed frame as a projection layer in
+`application::space(xr::spaces::world)`, and that space is created as
+`XR_REFERENCE_SPACE_TYPE_STAGE` (`client/application.cpp:1351`), with
+`pose[i] = view_info.pose[i]` passed through verbatim. `head` comes from the
+`out_head_relation` of the same `wivrn_hmd::get_view_poses()` call the squash
+path makes, which `pose_list` maintains in the tracking origin.
+
+`quads[].pose` is **not** in that space. OpenXR's state tracker re-expresses
+every composition layer pose relative to the head device before the compositor
+sees it — `handle_space()` in `oxr_session_frame_end.c` computes
+`T_head_layer = inverse(T_space_head) · T_space_layer` — whatever reference
+space the application actually used. So:
+
+```
+quad_in_stage = head ∘ quad.pose      # when view_space is false
+quad_stays_head_relative = quad.pose  # when view_space is true
+```
+
+This is exactly why `head` is recorded rather than approximated as the midpoint
+of the two eyes: every quad in the record hangs off it, and the midpoint is
+wrong by the eye-relation offset.
 
 Why the rule and not the container's own timestamps: Matroska's TimestampScale
 is 1 ms, and a raw-video pipe carries no per-frame pts, so `eyeN.mkv` gets a
@@ -142,6 +227,52 @@ in an `alpha_blend` session and is preserved bit-exact; it carries no transfer
 function, while RGB is sRGB-encoded (the source views are sRGB, so the sampler
 returns linear values and the shader re-encodes — the same conversion
 `foveation.comp` does).
+
+#### Alpha association: `premultiplied`
+
+`manifest.overlay.alpha` is `"premultiplied"`. This was read out of the blend
+pipeline, not assumed, because the offline compositor cannot tell from the
+pixels and gets a visibly wrong result either way — recording `straight` when
+the truth is premultiplied double-multiplies the overlay against passthrough.
+The evidence, in the order it settles the question:
+
+1. **The squash path is premultiplied unconditionally.** It runs monado's
+   `layer.comp`, whose accumulator starts at `vec4(0,0,0,0)` and blends
+   `accum.rgb = accum.rgb * (1 - src.a) + src.rgb` — Porter-Duff OVER written
+   in premultiplied form. A layer that declares itself *unpremultiplied* takes
+   the other branch, `mix(accum.rgb, rgba.rgb, rgba.a)`, which multiplies the
+   source by its own alpha on the way in. Either way the accumulator holds
+   `colour · alpha`, and it is never divided by `accum.a` before being stored.
+   WiVRn does honour the flag here: `layer_squasher.cpp:694` sets
+   `ubo.layers[i].layer_data.unpremultiplied_alpha = is_layer_unpremultiplied(...)`.
+2. **The fast path forwards the application's own image, and OpenXR's default
+   is premultiplied.** `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is an
+   opt-*out*; unset — the normal case — means "my colour already carries
+   alpha". Also, without `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`
+   monado hands the compositor a view whose alpha is swizzled to a hard 1.0
+   (`comp_swapchain.c`'s `no_alpha_components`), and at α=1 the two conventions
+   are numerically identical.
+3. **The client says the same thing out loud.** `client/shaders/reprojection.glsl`
+   does `outColor.rgb /= outColor.a` on the received frame before using it.
+   Dividing by alpha only makes sense if what arrived was colour times alpha.
+   The client also never sets the unpremultiplied bit on the layer it submits.
+
+**Transfer-function order matters.** The multiply happens in *linear* light and
+the sRGB encode is applied afterwards, so a byte in the file is
+`srgb_encode(colour_linear · alpha)`, not `srgb_encode(colour_linear) · alpha`.
+Undoing the association means linearising first, then dividing, then
+re-encoding — which is the order the client's shader uses too.
+
+**The one case where the manifest would be lying, and what the take does about
+it.** On the fast path WiVRn never reads the unpremultiplied bit. An
+application that submits a *single* projection layer with both
+`UNPREMULTIPLIED_ALPHA` and `BLEND_TEXTURE_SOURCE_ALPHA` therefore streams
+straight alpha while the manifest says premultiplied. (Adding a second layer to
+that same application would silently switch it to premultiplied, via the squash
+path — arguably a WiVRn bug in its own right, and out of scope here.) The take
+detects exactly that combination and writes a note into `manifest.notes` saying
+those frames are straight. A bundle that misdescribes its own pixels quietly is
+worse than one that says it noticed.
 
 Encoders and what `ffprobe -show_streams` reports:
 
@@ -312,21 +443,34 @@ Then, on the bundle:
 4. **The eyes differ.** `eye0.mkv` and `eye1.mkv` must not be byte-identical:
    `cmp overlay/eye0.mkv overlay/eye1.mkv` should report a difference. Identical
    files mean the per-eye source rects were wrong.
-5. **The pose track moves.** `jq -c '.eyes[0].pose.pos' telemetry.jsonl | uniq | head`
-   should show the head moving when you moved. `blend_mode` should read `alpha`
+5. **The pose track moves.** `jq -c '.head.pos' telemetry.jsonl | uniq | head`
+   should show the head moving when you moved, and `jq -c '.eyes[0].pose.pos'`
+   should track it about 3 cm to one side. `blend_mode` should read `alpha`
    throughout a HypXRland session.
-6. **Audio is there and in sync.** `ffprobe audio/app.flac` reports 48 kHz and
+6. **The quads are there and they are the monitors.**
+   ```sh
+   jq -c '.quads | length' telemetry.jsonl | sort | uniq -c
+   jq -c '.quads[] | {swapchain, size, view_space}' telemetry.jsonl | sort -u
+   ```
+   The count should equal the number of XR monitors you had open, and change
+   when you open or close one. Each distinct monitor should have its own stable
+   `swapchain` id and a plausible metre size. `view_space` should be `false` for
+   monitors placed in the room and `true` only for anything deliberately
+   head-locked. Move one monitor and confirm its `pose.pos` changes while the
+   others' do not — remembering the pose is head-relative, so they all move when
+   *you* move.
+7. **Audio is there and in sync.** `ffprobe audio/app.flac` reports 48 kHz and
    the channel count; the duration should match the take's wall length.
    `audio/app.json`'s `frames_dropped` should be 0 or very small. By inspection:
    ```sh
    ffplay -i audio/app.flac
    ```
    and check that a sound you made lands where you remember it.
-7. **pts sanity.** `ffprobe -select_streams v:0 -show_entries frame=pts_time -of csv=p=0 overlay/eye0.mkv | head`
+8. **pts sanity.** `ffprobe -select_streams v:0 -show_entries frame=pts_time -of csv=p=0 overlay/eye0.mkv | head`
    should step by `1/overlay_hz`, to millisecond rounding. This is a *nominal*
    timeline (see the alignment rule above); the check is that it is uniform and
    the right rate, not that it equals `t_host_ns`.
-8. **Notes.** Read `manifest.json`'s `notes`. A take with a large
+9. **Notes.** Read `manifest.json`'s `notes`. A take with a large
    frames-without-video count on easy content means the encoder could not keep
    up; try `--encoder png` or a lower `--overlay-hz`.
 
@@ -339,10 +483,23 @@ still report the finished bundle.
 
 - **Camera and mic sources (Phase 2).** `manifest.sources.cameras` and `.mic`
   are already in the contract, and already `false`.
-- **Grade B — per-monitor screencopy + layout telemetry** (research 27 §S2). The
-  quad poses/sizes/visibility are not yet in `telemetry.jsonl`; only the stamped
-  per-eye render pose is. Adding them is cheap and should happen before the
-  re-renderer needs them.
+- **Grade B — per-monitor screencopy.** The *placement* half is now recorded
+  (`quads` above), which was the irreversible part: a quad pose not written down
+  on the frame it belonged to cannot be recovered from anything else. The
+  *content* half — screencopying each XR monitor's headless output so the
+  re-renderer has pixels at arbitrary resolution rather than the eye buffer's —
+  is still to do, and can be added to old takes' successors without invalidating
+  these ones.
+- **Layer types other than quad.** Cylinder and equirect2 layers go through the
+  same squasher and are not in `quads`. HypXRland submits quads; a client that
+  used the others would have them silently missing from the Grade B record. The
+  record has a per-entry shape that can carry them when something needs it.
+- **A name for a quad.** There is genuinely nothing to record: no OpenXR
+  composition layer or swapchain carries a debug name, an application string or
+  an output tag, and neither monado nor WiVRn adds one. `name` is `null` and
+  will stay so until some channel — an xdg-tag-style side band from HypXRland,
+  most likely — provides one. Until then a monitor is identified by its
+  `swapchain` id, which is stable within a session.
 - **Exact per-frame container timestamps.** Would need a muxer that carries
   nanoseconds and an input format that carries per-frame pts — neither
   Matroska's 1 ms TimestampScale nor a raw-video pipe can. `telemetry.jsonl` is
