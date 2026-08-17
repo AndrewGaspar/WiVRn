@@ -77,6 +77,10 @@ private:
 	bool pace(uint32_t interval_ms);
 	void serve_pending_lists();
 
+	// Marks a transfer finished before its last packet is sent, so a host that
+	// pulls the next file the moment it sees the end is never refused
+	void retire_active(uint64_t request_id);
+
 	void send_end(uint64_t request_id, wivrn::recorder_result result, std::string detail, uint64_t size = 0);
 
 	// Only started when a request needs it

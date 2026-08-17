@@ -56,12 +56,57 @@ struct fd_holder
 	        fd(fd) {}
 	fd_holder(const fd_holder &) = delete;
 	fd_holder & operator=(const fd_holder &) = delete;
+	fd_holder(fd_holder && other) noexcept :
+	        fd(other.fd)
+	{
+		other.fd = -1;
+	}
+	fd_holder & operator=(fd_holder && other) noexcept
+	{
+		std::swap(fd, other.fd);
+		return *this;
+	}
 	~fd_holder()
 	{
 		if (fd >= 0)
 			::close(fd);
 	}
 };
+
+// Appends every transferable file of one open directory to the listing, naming
+// each one as the host must ask for it: bare in the recorder directory itself,
+// and prefixed with "cameras/" one level down.
+void list_directory(DIR * dir, std::string_view prefix, from_headset::recorder_listing & listing)
+{
+	const int dir_fd = ::dirfd(dir);
+	while (dirent * entry = ::readdir(dir))
+	{
+		if (listing.entries.size() >= max_listed_entries)
+			break;
+
+		std::string name = std::string(prefix) + entry->d_name;
+		// A MediaProjection recording is listed by its video alone -- its
+		// sidecar is pulled with it, not chosen separately. Every file of a
+		// device-side take is its own output and is listed on its own.
+		const bool complete = is_valid_recording_name(name) and (name.ends_with(".mp4") or is_take_file_name(name));
+		const bool in_progress = name.ends_with(".partial") and is_valid_recording_name(std::string_view(name).substr(0, name.size() - 8));
+		if (not complete and not in_progress)
+			continue;
+
+		struct stat st;
+		if (::fstatat(dir_fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+			continue;
+		if (not S_ISREG(st.st_mode))
+			continue;
+
+		listing.entries.push_back(recorder_entry{
+		        .name = std::move(name),
+		        .size = uint64_t(st.st_size),
+		        .modified_s = int64_t(st.st_mtime),
+		        .complete = complete,
+		});
+	}
+}
 
 std::string errno_detail(const char * what, int error)
 {
@@ -187,8 +232,27 @@ void hypxr_recorder_transfer::cancel(uint64_t request_id)
 	cv.notify_all();
 }
 
+// A transfer stops being the active one the instant its last packet is on the
+// wire, not once the worker gets back around to its own bookkeeping. A host
+// that pulls a device-side take pulls five files in a row, each one issued as
+// soon as the previous one's end packet arrives, and without this it would
+// occasionally be told a transfer was already in progress when the only one
+// had just finished.
+//
+// Guarded on the id so that answering some other request -- a rejection, a
+// cancelled queue entry -- can never retire a transfer that is still running.
+void hypxr_recorder_transfer::retire_active(uint64_t request_id)
+{
+	std::lock_guard lock(mutex);
+	if (active_pull != request_id)
+		return;
+	active_pull = 0;
+	completed_pull = request_id;
+}
+
 void hypxr_recorder_transfer::send_end(uint64_t request_id, recorder_result result, std::string detail, uint64_t size)
 {
+	retire_active(request_id);
 	send(from_headset::recorder_transfer_end{
 	        .request_id = request_id,
 	        .result = result,
@@ -292,32 +356,21 @@ void hypxr_recorder_transfer::serve_list(uint64_t request_id)
 		return;
 	}
 
-	const int dir_fd = ::dirfd(dir);
-	while (dirent * entry = ::readdir(dir))
-	{
-		if (listing.entries.size() >= max_listed_entries)
-			break;
-
-		std::string name = entry->d_name;
-		const bool complete = is_valid_recording_name(name) and name.ends_with(".mp4");
-		const bool in_progress = name.ends_with(".partial") and is_valid_recording_name(std::string_view(name).substr(0, name.size() - 8));
-		if (not complete and not in_progress)
-			continue;
-
-		struct stat st;
-		if (::fstatat(dir_fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-			continue;
-		if (not S_ISREG(st.st_mode))
-			continue;
-
-		listing.entries.push_back(recorder_entry{
-		        .name = std::move(name),
-		        .size = uint64_t(st.st_size),
-		        .modified_s = int64_t(st.st_mtime),
-		        .complete = complete,
-		});
-	}
+	list_directory(dir, "", listing);
 	::closedir(dir);
+
+	// A device-side take writes its per-camera videos one level down. That is
+	// the only nesting there is, and it is entered by its literal name so no
+	// other directory can be enumerated through this path.
+	if (listing.entries.size() < max_listed_entries)
+	{
+		std::string camera_path = directory + "/" + std::string(camera_subdirectory.substr(0, camera_subdirectory.size() - 1));
+		if (DIR * cameras = ::opendir(camera_path.c_str()))
+		{
+			list_directory(cameras, camera_subdirectory, listing);
+			::closedir(cameras);
+		}
+	}
 
 	std::ranges::sort(listing.entries, [](const recorder_entry & a, const recorder_entry & b) {
 		if (a.modified_s != b.modified_s)
@@ -352,9 +405,33 @@ void hypxr_recorder_transfer::serve_pull(const pull_job & job)
 		return;
 	}
 
+	// A take's camera video is one level down. Walk into that directory
+	// explicitly, with the same O_NOFOLLOW the file itself gets, so a symbolic
+	// link planted where "cameras" should be cannot redirect the read either.
+	std::string leaf = job.name;
+	if (leaf.starts_with(camera_subdirectory))
+	{
+		leaf = leaf.substr(camera_subdirectory.size());
+		fd_holder subdirectory(::openat(dir.fd,
+		                                std::string(camera_subdirectory.substr(0, camera_subdirectory.size() - 1)).c_str(),
+		                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (subdirectory.fd < 0)
+		{
+			const int error = errno;
+			if (error == ENOENT)
+				send_end(job.request_id, recorder_result::rejected, "no such recording");
+			else if (error == ELOOP or error == ENOTDIR)
+				send_end(job.request_id, recorder_result::rejected, "the camera directory is not a directory");
+			else
+				send_end(job.request_id, recorder_result::internal_error, errno_detail("cannot open the camera directory", error));
+			return;
+		}
+		dir = std::move(subdirectory);
+	}
+
 	// O_NOFOLLOW so a symbolic link planted in the recorder directory cannot
 	// make us read anything outside it.
-	fd_holder file(::openat(dir.fd, job.name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+	fd_holder file(::openat(dir.fd, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	if (file.fd < 0)
 	{
 		const int error = errno;
@@ -467,6 +544,7 @@ void hypxr_recorder_transfer::serve_pull(const pull_job & job)
 			}
 		}
 
+		retire_active(job.request_id);
 		send(from_headset::recorder_transfer_end{
 		        .request_id = job.request_id,
 		        .result = recorder_result::ok,
