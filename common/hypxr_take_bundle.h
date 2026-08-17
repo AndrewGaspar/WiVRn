@@ -79,6 +79,75 @@ struct take_eye
 	take_fov fov;
 };
 
+// Whether the colour channels of the recorded overlay have already been
+// multiplied by alpha. The offline compositor cannot infer this from the pixels
+// and gets it visibly wrong either way, so it is recorded rather than assumed.
+//
+// WiVRn's answer is premultiplied; see docs/hypxrtake-host-capture.md for the
+// evidence, including the one narrow case where it is not and the take says so
+// in manifest.notes. Note the order the two operations happen in: the multiply
+// is done in LINEAR light and the sRGB encode is applied afterwards, so a byte
+// in the file is srgb_encode(colour_linear * alpha). Undoing it means
+// linearising first, dividing, then re-encoding.
+enum class take_alpha : uint8_t
+{
+	straight, // unassociated: colour is independent of alpha
+	premultiplied,
+};
+
+const char * to_string(take_alpha);
+
+enum class take_eye_visibility : uint8_t
+{
+	both,
+	left,
+	right,
+	none,
+};
+
+const char * to_string(take_eye_visibility);
+
+// One quad composition layer, as submitted for one frame. This is the Grade B
+// record: content plus placement, enough for the offline compositor to
+// re-render the layer itself at any resolution instead of reprojecting the
+// matte it was baked into.
+//
+// The pose is HEAD-RELATIVE, not world: OpenXR's state tracker re-expresses
+// every layer pose relative to the head device before the compositor ever sees
+// it, whatever reference space the application submitted it in. Compose it with
+// the record's head pose to put it in the same space as the eye poses -- unless
+// view_space is set, in which case head-relative is where it is meant to stay.
+struct take_quad
+{
+	// Composition order within the frame, back to front, as the application
+	// submitted them. The re-renderer needs it and nothing else carries it.
+	uint32_t index = 0;
+	// Nothing in an OpenXR composition layer names it. Recorded as null
+	// until some channel does, so readers can be written against the field
+	// now rather than against its absence.
+	std::optional<std::string> name;
+	take_pose pose;
+	// Width and height in metres.
+	std::array<float, 2> size{};
+	take_eye_visibility visibility = take_eye_visibility::both;
+	// The layer is locked to the head rather than to the room: the pose is
+	// meant to stay head-relative and only be adjusted for the IPD. Without
+	// this the pose is head-relative only as an artefact of how it was
+	// submitted, and gets re-anchored to the head's live pose at composite
+	// time. Recording which of the two it is decides whether a re-render
+	// leaves the layer stuck to the viewer or nails it to the room.
+	bool view_space = false;
+
+	// Which pixels this frame drew from. swapchain is a small id assigned in
+	// order of first appearance within the take: OpenXR swapchains have no
+	// identity of their own that survives leaving the compositor.
+	uint32_t swapchain = 0;
+	uint32_t image = 0;
+	uint32_t array_layer = 0;
+	// x, y, width, height in texels.
+	std::array<int32_t, 4> rect{};
+};
+
 // One line of telemetry.jsonl: one composited frame, whether or not its pixels
 // survived to the video.
 struct take_telemetry_record
@@ -89,6 +158,13 @@ struct take_telemetry_record
 	// Composited-frame index within the take, from 0, gap-free. The n-th
 	// frame in overlay/eyeN.mkv is the n-th record with dropped == false.
 	uint64_t frame = 0;
+	// The head pose the eyes and the quads hang off, in the same tracking
+	// space as the stamped eye poses. Recorded rather than left to be
+	// approximated as the midpoint of the two eyes: that approximation is
+	// wrong by the eye-relation offset, and every quad pose in this record is
+	// expressed relative to this pose, so getting it from the source matters
+	// twice.
+	take_pose head;
 	std::array<take_eye, 2> eyes{};
 	// The STAGE correction actually accumulated at this frame, or nothing
 	// when the runtime has never moved STAGE under this session. Recorded
@@ -97,11 +173,16 @@ struct take_telemetry_record
 	std::optional<take_pose> stage_correction;
 	// True for XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND.
 	bool alpha_blend = false;
+	// Every quad layer this frame composited, in submission order. Empty on
+	// the fast path, where the frame is one projection layer and there is
+	// nothing to re-render.
+	std::vector<take_quad> quads;
 	// The frame was composited and stamped, but its pixels never reached the
 	// encoder -- readback queue full, or the encoder behind.
 	bool dropped = false;
 };
 
+std::string to_json(const take_quad &);
 std::string to_json(const take_telemetry_record &);
 
 // One line of clock.jsonl.
@@ -151,6 +232,7 @@ struct take_manifest
 	uint32_t overlay_height = 0;
 	std::string overlay_encoder;
 	uint32_t overlay_target_hz = 0;
+	take_alpha overlay_alpha = take_alpha::straight;
 
 	std::vector<std::string> notes;
 };

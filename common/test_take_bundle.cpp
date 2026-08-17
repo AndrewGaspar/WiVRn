@@ -57,6 +57,7 @@ take_manifest complete_manifest()
 	m.overlay_height = 2208;
 	m.overlay_encoder = "ffv1";
 	m.overlay_target_hz = 45;
+	m.overlay_alpha = take_alpha::premultiplied;
 	return m;
 }
 
@@ -94,6 +95,8 @@ int main()
 		take_telemetry_record r;
 		r.t_host_ns = 123456789012345;
 		r.frame = 42;
+		r.head.pos = {0.0f, 1.62f, -0.25f};
+		r.head.quat = {0, 0.3826834f, 0, 0.9238795f};
 		r.eyes[0].pose.pos = {-0.032f, 1.6f, 0.0f};
 		r.eyes[0].pose.quat = {0, 0, 0, 1};
 		r.eyes[0].fov = {-0.9f, 0.9f, 0.85f, -0.95f};
@@ -107,12 +110,17 @@ int main()
 		// round-tripping through a parser this tree does not have.
 		assert(contains(j, "\"t_host_ns\":123456789012345"));
 		assert(contains(j, "\"frame\":42"));
+		// The head is recorded, not left to be approximated from the eyes
+		assert(contains(j, "\"head\":{\"pos\":[0,1.62,-0.25],\"quat\":[0,0.382683396,0,0.923879504]}"));
 		assert(contains(j, "\"eyes\":["));
 		assert(contains(j, "\"pos\":[-0.0320000015,1.60000002,0]"));
 		assert(contains(j, "\"quat\":[0,0,0,1]"));
 		assert(contains(j, "\"fov\":{\"l\":-0.899999976,\"r\":0.899999976,\"u\":0.850000024,\"d\":-0.949999988}"));
 		assert(contains(j, "\"stage_correction\":null"));
 		assert(contains(j, "\"blend_mode\":\"alpha\""));
+		// A frame with no quad layers still carries the key, so a reader
+		// never has to tell "no quads" from "an older take"
+		assert(contains(j, "\"quads\":[]"));
 		// A frame that was not dropped does not say so
 		assert(not contains(j, "dropped"));
 		assert(j.front() == '{' and j.back() == '}');
@@ -133,6 +141,57 @@ int main()
 		const auto j3 = to_json(r);
 		assert(not contains(j3, "nan"));
 		assert(not contains(j3, "inf"));
+	}
+
+	// -------------------------------------------------------- quads (B) ---
+	{
+		take_quad q;
+		q.index = 2;
+		q.pose.pos = {0.4f, 0.1f, -1.5f};
+		q.pose.quat = {0, 0, 0, 1};
+		q.size = {1.2f, 0.675f};
+		q.visibility = take_eye_visibility::both;
+		q.swapchain = 5;
+		q.image = 1;
+		q.array_layer = 0;
+		q.rect = {0, 0, 1920, 1080};
+
+		assert(to_json(q) ==
+		       R"({"index":2,"name":null,"pose":{"pos":[0.400000006,0.100000001,-1.5],"quat":[0,0,0,1]},)"
+		       R"("size":[1.20000005,0.675000012],"visibility":"both","view_space":false,)"
+		       R"("swapchain":5,"image":1,"array_layer":0,"rect":[0,0,1920,1080]})");
+
+		// A head-locked layer is a different thing from one that merely
+		// arrived head-relative, and the re-renderer has to be told which
+		q.view_space = true;
+		assert(contains(to_json(q), "\"view_space\":true"));
+		q.view_space = false;
+
+		// Every visibility spells out, because "0" would not
+		q.visibility = take_eye_visibility::left;
+		assert(contains(to_json(q), "\"visibility\":\"left\""));
+		q.visibility = take_eye_visibility::right;
+		assert(contains(to_json(q), "\"visibility\":\"right\""));
+		q.visibility = take_eye_visibility::none;
+		assert(contains(to_json(q), "\"visibility\":\"none\""));
+
+		// The name field exists now so readers can be written against it,
+		// and escapes when something eventually fills it in
+		q.name = "DP-3 \"main\"";
+		assert(contains(to_json(q), R"("name":"DP-3 \"main\"")"));
+
+		// Quads ride the frame record they belong to, in submission order
+		take_telemetry_record r;
+		take_quad a, b;
+		a.index = 0;
+		a.swapchain = 1;
+		b.index = 1;
+		b.swapchain = 2;
+		r.quads = {a, b};
+		const auto j = to_json(r);
+		assert(contains(j, R"("quads":[{"index":0,)"));
+		assert(j.find("\"swapchain\":1") < j.find("\"swapchain\":2"));
+		assert(j.find('\n') == std::string::npos);
 	}
 
 	// ------------------------------------------------------------ clock ---
@@ -165,7 +224,17 @@ int main()
 		assert(contains(j, "\"protocol_version_hex\": \"0x593b34ecc1a02b60\""));
 		assert(contains(j, "\"sources\": {\"overlay\": true, \"app_audio\": true, \"cameras\": false, \"mic\": false}"));
 		assert(contains(j, "\"format\": \"rgba\""));
+		// The compositor cannot infer this from the pixels and gets it
+		// visibly wrong either way, so it is always stated
+		assert(contains(j, "\"alpha\": \"premultiplied\""));
 		assert(contains(j, "\"eye_count\": 2"));
+		{
+			auto straight = complete_manifest();
+			straight.overlay_alpha = take_alpha::straight;
+			assert(contains(to_json(straight), "\"alpha\": \"straight\""));
+		}
+		assert(to_string(take_alpha::straight) == std::string("straight"));
+		assert(to_string(take_alpha::premultiplied) == std::string("premultiplied"));
 		assert(contains(j, "\"notes\": []"));
 
 		// Every required piece of provenance is required

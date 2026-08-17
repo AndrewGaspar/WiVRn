@@ -145,6 +145,48 @@ bool is_valid_take_id(std::string_view id)
 	return id.empty();
 }
 
+const char * to_string(take_alpha a)
+{
+	return a == take_alpha::premultiplied ? "premultiplied" : "straight";
+}
+
+const char * to_string(take_eye_visibility v)
+{
+	switch (v)
+	{
+		case take_eye_visibility::both:
+			return "both";
+		case take_eye_visibility::left:
+			return "left";
+		case take_eye_visibility::right:
+			return "right";
+		case take_eye_visibility::none:
+			return "none";
+	}
+	return "both";
+}
+
+std::string to_json(const take_quad & q)
+{
+	return std::format(
+	        R"({{"index":{},"name":{},"pose":{},"size":[{},{}],"visibility":"{}","view_space":{},)"
+	        R"("swapchain":{},"image":{},"array_layer":{},"rect":[{},{},{},{}]}})",
+	        q.index,
+	        q.name ? std::format("\"{}\"", json_escape(*q.name)) : "null",
+	        pose_json(q.pose),
+	        f(q.size[0]),
+	        f(q.size[1]),
+	        to_string(q.visibility),
+	        q.view_space ? "true" : "false",
+	        q.swapchain,
+	        q.image,
+	        q.array_layer,
+	        q.rect[0],
+	        q.rect[1],
+	        q.rect[2],
+	        q.rect[3]);
+}
+
 std::string to_json(const take_telemetry_record & r)
 {
 	std::string eyes;
@@ -161,12 +203,22 @@ std::string to_json(const take_telemetry_record & r)
 		                    f(e.fov.d));
 	}
 
-	std::string out = std::format(R"({{"t_host_ns":{},"frame":{},"eyes":[{}],"stage_correction":{},"blend_mode":"{}")",
+	std::string quads;
+	for (size_t i = 0; i < r.quads.size(); ++i)
+	{
+		if (i)
+			quads += ',';
+		quads += to_json(r.quads[i]);
+	}
+
+	std::string out = std::format(R"({{"t_host_ns":{},"frame":{},"head":{},"eyes":[{}],"stage_correction":{},"blend_mode":"{}","quads":[{}])",
 	                              r.t_host_ns,
 	                              r.frame,
+	                              pose_json(r.head),
 	                              eyes,
 	                              r.stage_correction ? pose_json(*r.stage_correction) : "null",
-	                              r.alpha_blend ? "alpha" : "opaque");
+	                              r.alpha_blend ? "alpha" : "opaque",
+	                              quads);
 	// Only the exceptional case carries the key, so the common line stays the
 	// shape the compositor reads fastest.
 	if (r.dropped)
@@ -234,7 +286,7 @@ std::string to_json(const take_manifest & m)
 	        "  \"take_id\": \"{}\",\n"
 	        "  \"host\": {{\"git_desc\": \"{}\", \"protocol_version_hex\": \"{}\", \"tree_commit\": \"{}\"}},\n"
 	        "  \"sources\": {{\"overlay\": {}, \"app_audio\": {}, \"cameras\": false, \"mic\": false}},\n"
-	        "  \"overlay\": {{\"width\": {}, \"height\": {}, \"format\": \"rgba\", \"encoder\": \"{}\", \"target_hz\": {}, \"eye_count\": 2}},\n"
+	        "  \"overlay\": {{\"width\": {}, \"height\": {}, \"format\": \"rgba\", \"alpha\": \"{}\", \"encoder\": \"{}\", \"target_hz\": {}, \"eye_count\": 2}},\n"
 	        "  \"notes\": [{}]\n"
 	        "}}\n",
 	        json_escape(m.take_id),
@@ -245,6 +297,7 @@ std::string to_json(const take_manifest & m)
 	        m.source_app_audio ? "true" : "false",
 	        m.overlay_width,
 	        m.overlay_height,
+	        to_string(m.overlay_alpha),
 	        json_escape(m.overlay_encoder),
 	        m.overlay_target_hz,
 	        notes);
