@@ -1146,3 +1146,123 @@ Known limits that are not questions:
 The protocol version hash changed again (`0x3b611d6105609e5c` to
 `0x31fb598ecb986230`), so this APK and this host server must be installed as a
 pair, and neither speaks to the currently deployed counterpart.
+
+## First attended run of the device-side take (2026-08-17)
+
+The take ran on hardware for the first time. **Partial success with a decisive
+failure signature**, and the failure is worth more than the success because it
+is unambiguous.
+
+### What worked
+
+- The permission flow, end to end: `requesting_consent` → the wearer accepted
+  Horizon's dialog → `granted`, and a second take asked for nothing.
+- `openCamera()` succeeded on both cameras.
+- **Every characteristic came back with real values.** This is the part that
+  answers questions this doc had been carrying as unknowns:
+
+| Question this doc asked | Measured on hardware |
+|---|---|
+| Are intrinsics populated at all? | **Yes.** fx ≈ 867.3, principal point ≈ (641, 638) |
+| Which array are they in? | `SENSOR_INFO_ACTIVE_ARRAY_SIZE` 1280×1280 |
+| `LENS_POSE_REFERENCE`? | **`GYROSCOPE`** — so the origin is the IMU, *not* the OpenXR VIEW origin |
+| `SENSOR_INFO_TIMESTAMP_SOURCE`? | **`UNKNOWN`** — so sensor stamps are `CLOCK_MONOTONIC`, and the take's `t_xr_ns` mapping goes through the monotonic reading |
+| Frame-rate ranges? | `[1, 30]` present |
+| Is `LENS_DISTORTION` published? | **No** — null |
+| Is `SENSOR_ROLLING_SHUTTER_SKEW` published? | **No** — `-1` |
+- The microphone tee worked exactly as designed: a 76.8 s 48 kHz mono WAV,
+  peak −2.1 dBFS, 91% non-zero samples, 192 frames dropped out of 3,685,248
+  (4 ms). It transferred and joined into the host bundle.
+
+**The silver lining, and it is a real one:** Camera2 characteristics are static
+metadata and arrive *before* — and independently of — any frame delivery. So a
+take harvests full calibration even on a run where the cameras never produce a
+single frame. Every number in the table above came out of a run that recorded
+no video at all. Calibration harvesting is therefore not gated on the capture
+path working, and a failed take is still evidence.
+
+### What failed
+
+Both cameras, identically:
+
+```text
+"camera disconnected during the take"
+"encoder produced no samples; the video was left as a .partial"
+"0 frames captured, 0 encoded, 0 dropped before the encoder, 0 without a capture result"
+```
+
+Zero capture callbacks, then `onDisconnected`. Note what did **not** happen:
+`onConfigureFailed` never fired, so the capture session was configured and the
+**MediaCodec input surface was accepted** — which retires the single largest
+open question this doc has been carrying since the take was written. The
+cameras were handed over and then taken away.
+
+### Diagnosis
+
+The take was running in `:hypxrrecorder`, the recorder's helper process. That
+process has a foreground service with `foregroundServiceType="camera"` and **no
+OpenXR session**; the immersive session lives in the main process. Horizon
+delivers the passthrough cameras to the app that is *presenting*, and a sibling
+process that presents nothing is not it. Characteristics are static metadata and
+come back regardless, which is precisely why the take looked healthy right up to
+the moment frames should have started.
+
+Ruled out by the run itself:
+
+- **Not the MediaCodec surface** — no `onConfigureFailed`.
+- **Not the permission** — granted, and characteristics readable.
+- **Not passthrough being off** — the session had it on throughout.
+
+### The fix
+
+Camera capture moves into the main process, the one holding the `XrSession`.
+It keeps its own foreground service so a take survives the app losing focus, and
+the permission Activity moves with it because it answers into state that now
+lives there. The control path loses a hop: `MainActivity` calls the take
+controller directly instead of going through the recorder's content provider,
+which would otherwise have driven a second, inert copy of the take's state in
+the helper process. The MediaProjection recorder is untouched and stays in its
+helper process.
+
+Render-loop safety, since the take is now a tenant of the process that renders:
+setup — two encoders configured, two cameras opened — runs on the take's own
+`HandlerThread`, not on the thread the process dispatches activity lifecycle and
+input on. Every camera callback was already on its own thread. **No wire change**:
+moving capture between processes of the same APK touches no packet, so the
+protocol hash is unchanged and this APK pairs with the same server.
+
+Two new fields exist so the next run does not have to reason from absence:
+
+- `capture_process` in the JSONL header — which process opened the cameras.
+- `offered_sizes` per camera — every size the camera published for an encoder
+  surface. "We asked for 1280×960 against a 1280×1280 active array" was a live
+  suspect after this run and could not be checked, because the list the camera
+  actually published was nowhere in the file.
+
+### ATTENDED CHECKLIST: does moving the take into the session's process fix it?
+
+Shorter than the first one, because most of it has already been answered. This
+run exists to settle one question and to collect what the first run could not.
+
+Deploy the paired APK and server (the protocol hash is **unchanged** from the
+first run, so the server does not strictly need replacing — but check it rather
+than assume). Then, donned, in an immersive session with passthrough on:
+
+| # | Step | Expected | What a failure means |
+|---|---|---|---|
+| 1 | `wivrnctl take-device start --cameras --mic`, wait ~30 s moving your head with something animating in view, `stop` | status reports two cameras and a microphone | — |
+| 2 | **The question.** `jq '.frame_counts' <first line of -cameras.jsonl>` | `captured` and `encoded` both non-zero for L and R | Zero again ⇒ the process was not the cause. Go straight to row 3 and read `capture_process`; then the next suspects are focus (was a system dialog up?) and whether Horizon wants the camera opened from the Activity rather than a Service. |
+| 3 | `jq '.capture_process' <first line>` | names the main process, not `:hypxrrecorder` | If it still says the helper, the manifest change did not take — reinstall. |
+| 4 | `jq '.intrinsics.L.offered_sizes, .intrinsics.L.effective_size'` | the published size list, and which one was taken | If frames still fail and the list contains 1280×1280 but not the size we asked for, retry with `--camera-size 1280x1280`: that is the second suspect, and this row is what makes it answerable. |
+| 5 | Play `cameras/…-camL.mp4` | passthrough video | An empty `.partial` with non-zero `captured` means the encoder, not the camera, is the problem. |
+| 6 | `jq -c 'select(.cam=="L" and (.dropped|not))' …-cameras.jsonl \| wc -l` against `ffprobe -count_frames` on camL.mp4 | equal | The ordinal rule is the join the compositor rests on. |
+| 7 | **Judder.** The wearer says, during step 1, whether the world judders and whether HypXRland monitors keep updating | no judder | Two camera encodes now share a process with the render loop. This is the row that decides whether the fix is usable, not just correct. Retry with `--camera-size 640x480` before concluding it is not. |
+| 8 | Doff mid-take, don again, stop | the take survives, or its notes say the camera disconnected | The foreground service exists for exactly this; a disconnect here is a different failure from the first run's and worth distinguishing. |
+| 9 | `wivrnctl recorder start` (the MediaProjection tier) during a take | both run | They are separate lifecycles in separate processes now; if one stops the other, that is new. |
+| 10 | Thermals: two consecutive 5-minute takes, judder question on the second | no thermal notice, judder unchanged | Unchanged from the first checklist, and still the thing that decides filming tier vs clip tier. |
+
+If row 2 passes, the remaining unknowns from the first checklist that were never
+reached — the axis-convention check (project a known target through the
+extrinsics; note that `LENS_POSE_REFERENCE` is `GYROSCOPE`, so the origin is the
+IMU and an offset to the VIEW origin may be needed), the PTS offset, and the
+dropped-frame count under load — all become answerable in the same session.
