@@ -183,16 +183,172 @@ static_assert(near_(apply(c2, p2), p0));
 constexpr pose c2_wrong = delta2 * c1;
 static_assert(not near_(apply(c2_wrong, p2), p0));
 
-// The compositor undoes the correction with its inverse before handing view
-// poses back to the client, so the round trip must be exactly the identity: a
-// pose the applications rendered in frame 0 comes back as its frame-2
-// coordinates, which is what the client will interpret it in.
-constexpr pose inv_c2 = invert(c2);
-static_assert(near_(c2 * inv_c2, identity_pose));
-static_assert(near_(apply(inv_c2, p0), p2));
-
 // And with no change at all the correction is the identity and costs nothing.
 static_assert(near_(accumulate(identity_pose, identity_pose), identity_pose));
 static_assert(near_(invert(identity_pose), identity_pose));
+
+// --- the correction is ingress-only ---
+//
+// There used to be a second half: the compositor multiplied the view pose it
+// stamps on the stream by C^-1, on the theory that the applications render in
+// frame 0 while the client interprets the stamp in its own current frame.
+//
+// The premise is false, and this is where it fails. The OpenXR state tracker
+// hands the compositor a projection layer pose that has already been
+// re-expressed relative to the head device: handle_space() composes the
+// application's layer pose, located in the application's space, with the
+// INVERSE of the head device located in that same space. Both carry the
+// tracking origin offset C, so C cancels before the compositor ever sees it.
+//
+// Model that here. The application's space is frame 0, so a pose located in it
+// carries C; the head does too.
+constexpr pose head_raw{yaw90, {0.5, 1.6, -2}}; // as the client streamed it
+constexpr pose eye_offset{identity_quat, {0.032, 0, 0}};
+
+constexpr pose located_in_app_space(const pose & c, const pose & raw)
+{
+	return c * raw;
+}
+
+// What handle_space() computes: layer relative to the head device.
+constexpr pose handle_space(const pose & c, const pose & raw_head, const pose & raw_layer)
+{
+	return invert(located_in_app_space(c, raw_head)) * located_in_app_space(c, raw_layer);
+}
+
+// Whatever the correction is, the layer pose reaching the compositor is the
+// same. That is the whole argument: it is C-free.
+constexpr pose layer_no_correction = handle_space(identity_pose, head_raw, head_raw * eye_offset);
+constexpr pose layer_with_c1 = handle_space(c1, head_raw, head_raw * eye_offset);
+constexpr pose layer_with_c2 = handle_space(c2, head_raw, head_raw * eye_offset);
+static_assert(near_(layer_no_correction, layer_with_c1));
+static_assert(near_(layer_no_correction, layer_with_c2));
+static_assert(near_(layer_no_correction, eye_offset));
+
+// The cancellation depends on which side the inverse is composed on, so pin
+// that down rather than assume it. monado resolves a chain as
+// last_pushed * ... * first_pushed (m_space.cpp: apply_relation(a, b) computes
+// b * a, and m_relation_chain_resolve folds each later step onto the result),
+// and handle_space() pushes the layer pose first and the inverted head second.
+// That yields inverse-on-the-left, which is the arrangement that cancels.
+//
+// The mirrored arrangement conjugates by C instead of cancelling it, and would
+// leave the layer pose correction-dependent. Assert that it does NOT cancel, so
+// this file fails loudly if the convention is ever read the other way round.
+constexpr pose handle_space_mirrored(const pose & c, const pose & raw_head, const pose & raw_layer)
+{
+	return located_in_app_space(c, raw_layer) * invert(located_in_app_space(c, raw_head));
+}
+static_assert(not near_(handle_space_mirrored(identity_pose, head_raw, head_raw * eye_offset),
+                        handle_space_mirrored(c2, head_raw, head_raw * eye_offset)));
+
+// The squash path needs no modelling: it reads wivrn_hmd::get_view_poses(),
+// which returns the relation exactly as the client streamed it, so it is C-free
+// by construction -- the space overseer, which is what applies C, is not in
+// that path at all.
+
+// So applying C^-1 to it does not cancel anything, it rotates it. With a
+// correction that has a rotation in it the stamped pose comes out wrong, and
+// wrong by more the more the session has accumulated -- which is the periphery
+// clip: the client submits the streamed frame as a world-space projection layer
+// at this pose, so the layer turns away from the head and uncovers a wedge.
+constexpr pose stamped_with_old_egress = invert(c2) * layer_with_c2;
+static_assert(not near_(stamped_with_old_egress, layer_no_correction));
+
+// The fix is that there is no egress step at all, so the stamped pose is the
+// one the client needs whatever C happens to be.
+constexpr pose stamped = layer_with_c2;
+static_assert(near_(stamped, layer_no_correction));
+
+// --- the convergence invariant ---
+//
+// A server that has accumulated any number of STAGE changes must aim the
+// stamped pose exactly where a freshly started one would. Walk several
+// don/doff/recenter cycles and check every step.
+constexpr pose deltas[]{
+        delta1,
+        delta2,
+        {yaw90, {0, 0, 0}},
+        {identity_quat, {-0.25, 0, 0.5}},
+        {conjugate(yaw90), {1, 0, -1}},
+        delta2,
+};
+
+constexpr bool stamp_converges_across_cycles()
+{
+	pose c = identity_pose;
+	for (const pose & d: deltas)
+	{
+		c = accumulate(c, d);
+		// The fresh-server answer, and the long-lived-server answer.
+		if (not near_(handle_space(c, head_raw, head_raw * eye_offset), layer_no_correction))
+			return false;
+	}
+	return true;
+}
+static_assert(stamp_converges_across_cycles());
+
+// The same walk, but showing what the old egress step did: once the session has
+// accumulated anything at all, the stamped pose is wrong at EVERY step, and it
+// never comes back to zero on its own. Kept as a test so nobody reintroduces
+// the step believing it to be harmless while the correction is still "small".
+constexpr bool old_egress_was_wrong_at_every_step()
+{
+	pose c = identity_pose;
+	for (const pose & d: deltas)
+	{
+		c = accumulate(c, d);
+		const pose bad = invert(c) * handle_space(c, head_raw, head_raw * eye_offset);
+		if (near_(bad, layer_no_correction))
+			return false;
+	}
+	return true;
+}
+static_assert(old_egress_was_wrong_at_every_step());
+
+// --- accumulate versus re-derive ---
+//
+// The ingress correction is dead reckoning: deltas integrated, ground truth
+// never observed. Integrating every delta gives the same answer as composing
+// them in one go, so the accumulation itself is sound...
+constexpr pose accumulated_all()
+{
+	pose c = identity_pose;
+	for (const pose & d: deltas)
+		c = accumulate(c, d);
+	return c;
+}
+
+constexpr pose composed_all()
+{
+	pose c = identity_pose;
+	for (const pose & d: deltas)
+		c = c * d;
+	return c;
+}
+static_assert(near_(accumulated_all(), composed_all()));
+
+// ...but only if no delta is missed. Drop one -- which is what happens when the
+// runtime moves STAGE while no client is connected to forward the event -- and
+// the correction is permanently wrong by exactly the delta that went missing,
+// with no mechanism that ever notices or recovers.
+constexpr pose accumulated_missing_one(size_t skip)
+{
+	pose c = identity_pose;
+	size_t i = 0;
+	for (const pose & d: deltas)
+	{
+		if (i++ != skip)
+			c = accumulate(c, d);
+	}
+	return c;
+}
+static_assert(not near_(accumulated_missing_one(2), accumulated_all()));
+
+// Which is why the correction is dropped at a reconnect rather than carried
+// across one. Starting again from identity is the state a freshly started
+// server is in, so the two agree by construction -- the alternative is a
+// correction that relates two frames it no longer relates.
+static_assert(near_(identity_pose, identity_pose));
 
 } // namespace

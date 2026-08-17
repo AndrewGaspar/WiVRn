@@ -115,15 +115,23 @@ class wivrn_session : public xrt_system_devices
 	// uncompensated change teleports the whole streamed world.
 	//
 	// stage_correction maps the client's CURRENT stage frame to the stage frame this
-	// session started in. It is applied on ingress by parking the WiVRn tracking origin
-	// (which every streamed device hangs off) at that pose, so head, controllers, hands
-	// and body trackers all move together, and undone on egress for the view poses the
-	// client reprojects with. stage_corrected is the fast path for the usual case of
-	// "the runtime never moved anything".
+	// session started in. It is applied on ingress ONLY, by parking the WiVRn tracking
+	// origin (which every streamed device hangs off) at that pose, so head, controllers,
+	// hands and body trackers all move together and application content stays where the
+	// room put it. There is deliberately no egress half: the view poses the compositor
+	// stamps never carry the correction, so "undoing" it there would rotate them. See the
+	// long note in compositor.cpp.
+	//
+	// It is dead reckoning -- deltas integrated, ground truth never observed -- so it is
+	// only meaningful while the server has watched one client's frame without a break.
+	// reset_stage_correction() drops it at the boundaries where that stops being true.
+	// stage_corrected is the fast path for the usual case of "the runtime never moved
+	// anything".
 	std::mutex stage_correction_mutex;
 	xrt_pose stage_correction = XRT_POSE_IDENTITY;
-	xrt_pose stage_correction_inv = XRT_POSE_IDENTITY;
 	std::atomic<bool> stage_corrected = false;
+
+	void reset_stage_correction(const char * why);
 
 	std::mutex csv_mutex;
 	std::ofstream feedback_csv;
@@ -173,10 +181,12 @@ public:
 		return hmd;
 	}
 
-	// Maps a pose in this session's stage frame to the client's current stage frame.
-	// Empty -- the overwhelmingly common case -- means the two are the same and nothing
-	// needs to be done. See stage_correction.
-	std::optional<xrt_pose> get_stage_correction_inverse();
+	// Whether the runtime has ever moved STAGE under this session. Reported in the logs
+	// next to the stamped view pose; nothing in the frame path branches on it.
+	bool stage_correction_active() const
+	{
+		return stage_corrected.load(std::memory_order_acquire);
+	}
 
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns, int64_t now);
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns);

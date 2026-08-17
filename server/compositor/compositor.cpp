@@ -389,25 +389,30 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		        });
 	}
 
-	// The client submits the streamed image as a projection layer in ITS stage space and
-	// reprojects it against ITS head pose, but the application rendered in ours. Those are
-	// the same frame until the headset runtime moves STAGE, at which point wivrn_session
-	// parks the tracking origin at the session's original stage frame so that nothing the
-	// applications see moves. Undo that here, or the world would be displayed at the old
-	// numeric coordinates in the new frame -- i.e. it would teleport, which is exactly the
-	// bug we are fixing.
-	auto to_client_stage = session.get_stage_correction_inverse();
-	if (to_client_stage)
-	{
-		for (int view = 0; view < 2; ++view)
-		{
-			xrt_pose pose = xrt_cast(view_info.pose[view]);
-			math_pose_transform(&*to_client_stage, &pose, &pose);
-			view_info.pose[view] = xrt_cast(pose);
-		}
-	}
-
-	log_stamped_fov(squashed, src_rect, to_client_stage.has_value(), view_info);
+	// No STAGE correction is applied to the pose stamped here, and applying one would be
+	// a bug. The poses that reach this point never carried the correction in the first
+	// place, by either route:
+	//
+	//   - The fast path takes the application's projection layer pose. The OpenXR state
+	//     tracker has already run it through oxr_session_frame_end.c handle_space(), which
+	//     re-expresses the layer relative to the head device by composing it with the
+	//     INVERSE of that same head device located in the application's space. Both terms
+	//     carry the tracking origin offset, so the offset cancels: what arrives is
+	//     independent of the correction.
+	//
+	//   - The squash path reads wivrn_hmd::get_view_poses() directly, which returns the
+	//     relation exactly as the client streamed it, before the space overseer applies
+	//     the offset to anything.
+	//
+	// So the correction's ingress half -- parking the tracking origin, which is what holds
+	// application content still across a STAGE change -- does its job without the view
+	// pose ever picking it up. An egress "undo" therefore does not cancel anything; it
+	// rotates the stamped pose by the accumulated correction. The client submits the
+	// streamed frame as a world-space projection layer at that pose, so the layer turns
+	// away from the head and uncovers a wedge of the display on one side, which reads as a
+	// field of view clipped in the periphery. The wedge grows with every STAGE change the
+	// session accumulates and only clears when the server restarts.
+	log_stamped_fov(squashed, src_rect, session.stage_correction_active(), view_info);
 
 	image_barriers.push_back(
 	        vk::ImageMemoryBarrier2{

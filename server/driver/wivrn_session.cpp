@@ -828,15 +828,35 @@ void wivrn_session::operator()(from_headset::user_presence_changed && event)
 	update_wear_state();
 }
 
-std::optional<xrt_pose> wivrn_session::get_stage_correction_inverse()
+void wivrn_session::reset_stage_correction(const char * why)
 {
-	// Fast path: the runtime never moved STAGE, which is what happens on virtually every
-	// session, so do not take a lock in the compositor's per-frame path for nothing.
-	if (not stage_corrected.load(std::memory_order_acquire))
-		return std::nullopt;
+	// The correction is integrated from deltas the client forwards. It is only meaningful
+	// as long as the server has seen every delta since it started integrating, and it has
+	// no way to observe the client's frame directly to check. Across a break -- a headset
+	// that disconnects and comes back, and with it a freshly created STAGE space -- any
+	// change the runtime made while nobody was listening is lost for good, and carrying
+	// the old correction forward applies a rotation and an offset that no longer relate
+	// the two frames. Starting from identity redefines "the frame this session started in"
+	// as the one the client is streaming now, which is exactly the state a freshly started
+	// server would be in. That is the convergence property worth having: a server that has
+	// been up for a week behaves like one started a minute ago.
+	{
+		std::lock_guard lock(stage_correction_mutex);
+		if (not stage_corrected.load(std::memory_order_relaxed))
+			return;
 
-	std::lock_guard lock(stage_correction_mutex);
-	return stage_correction_inv;
+		stage_correction = XRT_POSE_IDENTITY;
+		stage_corrected.store(false, std::memory_order_release);
+	}
+
+	U_LOG_W("[fov] stage correction reset to identity (%s)", why);
+
+	const xrt_pose identity = XRT_POSE_IDENTITY;
+	if (XRT_SUCCESS != xrt_space_overseer_set_tracking_origin_offset(
+	                           space_overseer,
+	                           static_cast<xrt_device &>(hmd).tracking_origin,
+	                           &identity))
+		U_LOG_E("failed to reset the STAGE correction on the tracking origin");
 }
 
 void wivrn_session::operator()(from_headset::reference_space_changed && event)
@@ -895,7 +915,6 @@ void wivrn_session::operator()(from_headset::reference_space_changed && event)
 	{
 		std::lock_guard lock(stage_correction_mutex);
 		math_pose_transform(&stage_correction, &delta, &stage_correction);
-		math_pose_invert(&stage_correction, &stage_correction_inv);
 		correction = stage_correction;
 		stage_corrected.store(true, std::memory_order_release);
 	}
@@ -1844,6 +1863,13 @@ void wivrn_session::reconnect(std::stop_token stop)
 
 				U_LOG_W("Session resumed with outdated settings. Restart the server for settings to apply.");
 			}
+
+			// The headset that just connected built a fresh STAGE space. Whatever the
+			// runtime did to that space while nobody was connected was never forwarded
+			// and can no longer be recovered, so the accumulated correction has stopped
+			// relating the two frames. Drop it rather than integrate on top of a basis
+			// that is gone.
+			reset_stage_correction("headset reconnected");
 
 			// update headset info
 
