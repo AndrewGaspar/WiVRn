@@ -279,27 +279,35 @@ public final class HypxrDeviceTakeService extends Service
 			return;
 		}
 
-		openCamera(manager, selection.left, HypxrTakeFiles.LEFT);
-		openCamera(manager, selection.right, HypxrTakeFiles.RIGHT);
+		// One at a time. Meta's own sample README limits an app to a single
+		// passthrough camera at once while its docs describe both, and the
+		// contradiction is open in their tracker -- so opening the second while
+		// the first is still being handed over is exactly how both would be
+		// lost. The second open waits for the first camera's fate, whatever it
+		// turns out to be, and the trace says which happened.
+		openCamera(manager, selection.left, HypxrTakeFiles.LEFT,
+			() -> openCamera(manager, selection.right, HypxrTakeFiles.RIGHT, () -> {}));
 	}
 
-	private void openCamera(CameraManager manager, HypxrPassthroughCameras.Candidate candidate, String eye)
+	private void openCamera(CameraManager manager, HypxrPassthroughCameras.Candidate candidate, String eye, Runnable next)
 	{
 		if (candidate == null)
 		{
 			notes.add("no camera for " + eye);
+			next.run();
 			return;
 		}
 		try
 		{
 			CameraStream stream = new CameraStream(eye, candidate, manager);
 			streams.add(stream);
-			stream.start(manager);
+			stream.start(manager, next);
 		}
 		catch (Exception e)
 		{
 			notes.add("camera " + eye + " (" + candidate.id + ") failed: " + e);
 			Log.e(TAG, "cannot start camera " + eye, e);
+			next.run();
 		}
 	}
 
@@ -356,6 +364,8 @@ public final class HypxrDeviceTakeService extends Service
 
 		/** Which sensor frame each encoded frame is. */
 		final HypxrFramePairing pairing;
+		/** Whether onOpened ever fired, which is what onDisconnected alone cannot say. */
+		private volatile boolean opened;
 
 		private volatile CameraDevice device;
 		private volatile CameraCaptureSession session;
@@ -500,33 +510,55 @@ public final class HypxrDeviceTakeService extends Service
 			return sizes;
 		}
 
-		void start(CameraManager manager) throws CameraAccessException
+		/**
+		 * Open this camera, and run {@code next} once its fate is known either
+		 * way.
+		 *
+		 * The trace matters as much as the outcome. Android documents that
+		 * {@code onDisconnected} may be called <em>instead of</em>
+		 * {@code onOpened} when the open itself fails -- so "disconnected" on
+		 * its own does not say whether the camera was ever handed over. The
+		 * first attended run could not tell those apart, and they are different
+		 * bug classes. Every transition is now recorded in order.
+		 */
+		void start(CameraManager manager, Runnable next) throws CameraAccessException
 		{
+			final HypxrOnce proceed = new HypxrOnce();
 			manager.openCamera(cameraId, new CameraDevice.StateCallback()
 			{
 				@Override
 				public void onOpened(CameraDevice camera)
 				{
+					opened = true;
+					calibration.notes.add("state: onOpened");
 					device = camera;
 					configure(camera);
+					if (proceed.enter())
+						next.run();
 				}
 
 				@Override
 				public void onDisconnected(CameraDevice camera)
 				{
-					Log.w(TAG, "camera " + eye + " disconnected");
-					calibration.notes.add("camera disconnected during the take");
+					Log.w(TAG, "camera " + eye + " disconnected (opened=" + opened + ")");
+					calibration.notes.add(opened
+						? "state: onDisconnected after onOpened -- the camera was handed over and then taken away"
+						: "state: onDisconnected without onOpened -- the open itself failed; the camera was never handed over");
 					camera.close();
 					device = null;
+					if (proceed.enter())
+						next.run();
 				}
 
 				@Override
 				public void onError(CameraDevice camera, int error)
 				{
 					Log.e(TAG, "camera " + eye + " error " + error);
-					calibration.notes.add("camera error " + error);
+					calibration.notes.add("state: onError " + error + " (" + errorName(error) + ", opened=" + opened + ")");
 					camera.close();
 					device = null;
+					if (proceed.enter())
+						next.run();
 				}
 			}, cameraHandler);
 		}
@@ -541,6 +573,11 @@ public final class HypxrDeviceTakeService extends Service
 					@Override
 					public void onConfigured(CameraCaptureSession configured)
 					{
+						// Recorded because its absence was misread once: no
+						// onConfigureFailed proves nothing if the session was
+						// never attempted.
+						calibration.notes.add("state: onConfigured (MediaCodec input surface accepted at " +
+							width + "x" + height + ")");
 						session = configured;
 						repeat(camera, configured);
 					}
@@ -874,6 +911,19 @@ public final class HypxrDeviceTakeService extends Service
 	private static int[] rect(Rect value)
 	{
 		return value == null ? null : new int[]{value.left, value.top, value.right, value.bottom};
+	}
+
+	private static String errorName(int error)
+	{
+		switch (error)
+		{
+			case CameraDevice.StateCallback.ERROR_CAMERA_IN_USE: return "ERROR_CAMERA_IN_USE";
+			case CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE: return "ERROR_MAX_CAMERAS_IN_USE";
+			case CameraDevice.StateCallback.ERROR_CAMERA_DISABLED: return "ERROR_CAMERA_DISABLED";
+			case CameraDevice.StateCallback.ERROR_CAMERA_DEVICE: return "ERROR_CAMERA_DEVICE";
+			case CameraDevice.StateCallback.ERROR_CAMERA_SERVICE: return "ERROR_CAMERA_SERVICE";
+			default: return "unknown";
+		}
 	}
 
 	private static String poseReferenceName(int reference)

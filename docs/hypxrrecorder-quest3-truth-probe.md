@@ -1191,78 +1191,157 @@ Both cameras, identically:
 "0 frames captured, 0 encoded, 0 dropped before the encoder, 0 without a capture result"
 ```
 
-Zero capture callbacks, then `onDisconnected`. Note what did **not** happen:
-`onConfigureFailed` never fired, so the capture session was configured and the
-**MediaCodec input surface was accepted** — which retires the single largest
-open question this doc has been carrying since the take was written. The
-cameras were handed over and then taken away.
+Zero capture callbacks, then `onDisconnected`.
 
-### Diagnosis
+### Diagnosis: three live hypotheses, and what the docs do to each
 
-The take was running in `:hypxrrecorder`, the recorder's helper process. That
-process has a foreground service with `foregroundServiceType="camera"` and **no
-OpenXR session**; the immersive session lives in the main process. Horizon
-delivers the passthrough cameras to the app that is *presenting*, and a sibling
-process that presents nothing is not it. Characteristics are static metadata and
-come back regardless, which is precisely why the take looked healthy right up to
-the moment frames should have started.
+An earlier draft of this section said the absence of `onConfigureFailed` proved
+the MediaCodec input surface had been accepted. **That was wrong**, and the
+error is worth recording. Android documents that `onDisconnected` "may be called
+instead of `onOpened` if opening the camera fails"
+([AOSP, `CameraDevice.StateCallback`](https://developer.android.com/reference/android/hardware/camera2/CameraDevice.StateCallback#onDisconnected(android.hardware.camera2.CameraDevice))).
+If the open failed outright, the capture session was never attempted, so
+`onConfigureFailed` could not have fired — its absence proves nothing. The first
+run did not record whether `onOpened` ever fired, and without that the evidence
+splits three ways.
 
-Ruled out by the run itself:
+Android also enumerates exactly three reasons for a disconnect: "a change in
+security policy or permissions; the physical disconnection of a removable camera
+device; or the camera being needed for a higher-priority camera API client"
+(same page). "The app is in the background" is not among them, which constrains
+every theory below.
 
-- **Not the MediaCodec surface** — no `onConfigureFailed`.
-- **Not the permission** — granted, and characteristics readable.
-- **Not passthrough being off** — the session had it on throughout.
+**H1 — the capture process holds no session.** The take ran in
+`:hypxrrecorder`, which has a foreground service and no `XrSession`, while the
+session lived in the main process.
 
-### The fix
+- *For:* Meta states that "Only a single foreground app can access camera data
+  at any time" and that "Once an app is minimized or closed, camera data will no
+  longer be provided"
+  ([Meta help](https://www.meta.com/help/quest/511837681585017/)); Meta's Unity
+  integration tears the camera down when the application is paused
+  ([Unity PCA docs](https://developers.meta.com/horizon/documentation/unity/unity-pca-documentation/)).
+  Every Meta sample opens the camera from an Activity in the main process, and
+  none uses a `Service` or a second process
+  ([native sample](https://github.com/meta-quest/Meta-Passthrough-Camera-API-Samples),
+  [Unity sample](https://github.com/oculus-samples/Unity-PassthroughCameraApiSamples)).
+- *Against, and this is decisive against the strong form:* Meta's own native
+  sample is **a flat 2D Compose Activity with no OpenXR session at all**, and it
+  works ([samples page](https://developers.meta.com/horizon/documentation/android-apps/passthrough-camera-samples/)).
+  So an `XrSession` is provably not a precondition for frame delivery. Meta's
+  restriction is phrased at *app* granularity and our app was foreground;
+  Android's while-in-use accounting is per UID and package, not per process
+  ([FGS restrictions](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start));
+  and a third-party project streams the passthrough cameras from a foreground
+  service on Quest ([t-34400/camera-fgs](https://github.com/t-34400/camera-fgs)).
+  What our helper process lacked that every working example has is **an
+  Activity**, not a session.
 
-Camera capture moves into the main process, the one holding the `XrSession`.
+**H2 — a MediaCodec input surface is not a legal capture target.** Meta
+demonstrates `ImageReader` and `SurfaceTexture`/`TextureView` only, and publishes
+no allow-list of output classes
+([samples page](https://developers.meta.com/horizon/documentation/android-apps/passthrough-camera-samples/)).
+Nothing in Meta's documentation says a `MediaCodec` surface works. This remains
+untested, and the first run did not disprove it.
+
+**H3 — only one passthrough camera may be open at a time.** We open both. Meta's
+sample README limits an app to one camera while the docs describe both, a
+contradiction that is open in Meta's tracker
+([issue #41](https://github.com/oculus-samples/Unity-PassthroughCameraApiSamples/issues/41)).
+Opening the second while the first was still being handed over is a plausible
+way to lose both, which is what happened.
+
+**Ruled out.** The size suspect is dead: 1280×960 is a first-class supported
+resolution on every OS version that has the API, and Meta explicitly advises
+picking a concrete tested resolution rather than the largest available
+([Passthrough Camera](https://developers.meta.com/horizon/documentation/android-apps/passthrough-camera/)).
+The permission is not it — it was granted and characteristics were readable.
+Passthrough being off is not it — the session had it on throughout.
+
+Worth checking against the headset's build: PCA is reported broken outright on
+some Horizon builds
+([issue #55](https://github.com/oculus-samples/Unity-PassthroughCameraApiSamples/issues/55)).
+
+### Two documented answers that change the compositor's job
+
+- **The frames are already rectified.** `LENS_DISTORTION` is null because Meta
+  does not expose distortion parameters, and a Meta engineer states the images
+  are undistorted: "the current Passthrough Camera images are undistorted
+  images. Unfortunately the distortion parameters are not accessible."
+  ([issue #24](https://github.com/oculus-samples/Unity-PassthroughCameraApiSamples/issues/24)).
+  So the null is expected and benign, and the compositor needs no distortion
+  model — a pinhole projection from the intrinsics is the right model.
+- **The sensor clock is not contractually comparable to anything else.** With
+  `SENSOR_INFO_TIMESTAMP_SOURCE` = `UNKNOWN`, Android says the timestamps
+  "measure time since an unspecified starting point" and "are not guaranteed to
+  be comparable to any other time source". The take's `t_xr_ns` mapping through
+  the `CLOCK_MONOTONIC` anchor therefore relies on undocumented behaviour. It is
+  very likely right on this device, and the take records the raw `t_device_ns`
+  and the anchor separately precisely so that it can be re-derived if it is not.
+
+### The change
+
+Camera capture moves into the main process — the one with the Activity and the
+session. This is **not** presented as a proven fix: H1's strong form is
+disproven, and what the move actually buys is that the take now matches the
+configuration Meta validates in every sample (camera opened from a process that
+owns a foreground Activity) instead of the one Meta has never shown working.
+
 It keeps its own foreground service so a take survives the app losing focus, and
 the permission Activity moves with it because it answers into state that now
 lives there. The control path loses a hop: `MainActivity` calls the take
-controller directly instead of going through the recorder's content provider,
+controller directly rather than going through the recorder's content provider,
 which would otherwise have driven a second, inert copy of the take's state in
-the helper process. The MediaProjection recorder is untouched and stays in its
-helper process.
+the helper process. The MediaProjection recorder is untouched.
 
 Render-loop safety, since the take is now a tenant of the process that renders:
 setup — two encoders configured, two cameras opened — runs on the take's own
-`HandlerThread`, not on the thread the process dispatches activity lifecycle and
-input on. Every camera callback was already on its own thread. **No wire change**:
-moving capture between processes of the same APK touches no packet, so the
-protocol hash is unchanged and this APK pairs with the same server.
+`HandlerThread`, not on the thread this process dispatches activity lifecycle
+and input on. Every camera callback was already on its own thread.
 
-Two new fields exist so the next run does not have to reason from absence:
+**No wire change.** Moving capture between processes of the same APK touches no
+packet: the protocol hash is `0x31fb598ecb986230`, unchanged, and identical to
+the one in the attended run's `manifest.json`. This APK pairs with the server
+that is already deployed.
 
-- `capture_process` in the JSONL header — which process opened the cameras.
-- `offered_sizes` per camera — every size the camera published for an encoder
-  surface. "We asked for 1280×960 against a 1280×1280 active array" was a live
-  suspect after this run and could not be checked, because the list the camera
-  actually published was nowhere in the file.
+Because one round cannot test three hypotheses by guessing, the rest of the
+change is about making the next run *discriminating* rather than merely hopeful:
 
-### ATTENDED CHECKLIST: does moving the take into the session's process fix it?
+- **The camera state trace is recorded.** Every transition, in order, with
+  whether `onOpened` had fired: `onDisconnected` before it means the open
+  failed; after it means the camera was handed over and taken away. `onError`
+  records the code by name — `ERROR_CAMERA_IN_USE` and
+  `ERROR_MAX_CAMERAS_IN_USE` would settle H3 outright. `onConfigured` is
+  recorded too, so "the surface was accepted" becomes a fact in the file rather
+  than an inference from an absent callback.
+- **The cameras are opened one at a time**, the second only once the first's
+  fate is known. If H3 is real, this alone may fix it, and the trace says so.
+- **`offered_sizes` and `capture_process`** are in the header, so the two
+  suspects that could not be checked from the first take's files now can be.
 
-Shorter than the first one, because most of it has already been answered. This
-run exists to settle one question and to collect what the first run could not.
+### ATTENDED CHECKLIST: which of the three is it?
 
-Deploy the paired APK and server (the protocol hash is **unchanged** from the
-first run, so the server does not strictly need replacing — but check it rather
-than assume). Then, donned, in an immersive session with passthrough on:
+Deploy the paired APK. The protocol hash is unchanged, so the currently
+deployed server already matches — verify rather than assume. Donned, in an
+immersive session with passthrough on.
 
-| # | Step | Expected | What a failure means |
+Row 2 is the whole run. Everything after it is either the celebration or the
+bisection.
+
+| # | Step | Expected | What it tells you |
 |---|---|---|---|
-| 1 | `wivrnctl take-device start --cameras --mic`, wait ~30 s moving your head with something animating in view, `stop` | status reports two cameras and a microphone | — |
-| 2 | **The question.** `jq '.frame_counts' <first line of -cameras.jsonl>` | `captured` and `encoded` both non-zero for L and R | Zero again ⇒ the process was not the cause. Go straight to row 3 and read `capture_process`; then the next suspects are focus (was a system dialog up?) and whether Horizon wants the camera opened from the Activity rather than a Service. |
-| 3 | `jq '.capture_process' <first line>` | names the main process, not `:hypxrrecorder` | If it still says the helper, the manifest change did not take — reinstall. |
-| 4 | `jq '.intrinsics.L.offered_sizes, .intrinsics.L.effective_size'` | the published size list, and which one was taken | If frames still fail and the list contains 1280×1280 but not the size we asked for, retry with `--camera-size 1280x1280`: that is the second suspect, and this row is what makes it answerable. |
-| 5 | Play `cameras/…-camL.mp4` | passthrough video | An empty `.partial` with non-zero `captured` means the encoder, not the camera, is the problem. |
-| 6 | `jq -c 'select(.cam=="L" and (.dropped|not))' …-cameras.jsonl \| wc -l` against `ffprobe -count_frames` on camL.mp4 | equal | The ordinal rule is the join the compositor rests on. |
-| 7 | **Judder.** The wearer says, during step 1, whether the world judders and whether HypXRland monitors keep updating | no judder | Two camera encodes now share a process with the render loop. This is the row that decides whether the fix is usable, not just correct. Retry with `--camera-size 640x480` before concluding it is not. |
-| 8 | Doff mid-take, don again, stop | the take survives, or its notes say the camera disconnected | The foreground service exists for exactly this; a disconnect here is a different failure from the first run's and worth distinguishing. |
-| 9 | `wivrnctl recorder start` (the MediaProjection tier) during a take | both run | They are separate lifecycles in separate processes now; if one stops the other, that is new. |
-| 10 | Thermals: two consecutive 5-minute takes, judder question on the second | no thermal notice, judder unchanged | Unchanged from the first checklist, and still the thing that decides filming tier vs clip tier. |
+| 1 | `wivrnctl take-device start --cameras --mic`, ~30 s with head motion and something animating in view, `stop` | status names two cameras and a microphone | — |
+| 2 | `jq '.frame_counts' <first line of -cameras.jsonl>` | `captured` and `encoded` non-zero for L and R | **Non-zero: it was H1** — the process, and the take works. Skip to row 6. **Zero: read the trace in row 3**, which now says which of H2/H3 it is. |
+| 3 | `jq -r '.intrinsics.L.notes[], .intrinsics.R.notes[]' <first line> \| grep '^state:'` | `onOpened` → `onConfigured` → frames | `onDisconnected` **without** `onOpened` ⇒ the open failed; the camera was never handed over, so H2 is not implicated and H3 or a policy denial is. `onDisconnected` **after** `onOpened` ⇒ handed over then taken; look at whether R's open is what killed L. `onError ERROR_CAMERA_IN_USE` or `ERROR_MAX_CAMERAS_IN_USE` on R ⇒ **H3 confirmed**, one camera at a time. `onConfigured` present with no frames ⇒ **H2 is the remaining suspect**: the surface was accepted and delivered nothing. |
+| 4 | `jq '.capture_process' <first line>` | the main process, not `:hypxrrecorder` | If it still names the helper, the manifest change did not take — reinstall before drawing any conclusion. |
+| 5 | If row 3 says H3: nothing to change — the opens are already sequenced. If it says H2: that is the next round's work (an `ImageReader` path feeding MediaCodec, which is the only target class Meta demonstrates) | — | Do not attempt it in the session; record and stop. |
+| 6 | Play `cameras/…-camL.mp4` | passthrough video | An empty `.partial` with non-zero `captured` means the encoder, not the camera. |
+| 7 | `jq -c 'select(.cam=="L" and (.dropped\|not))' …-cameras.jsonl \| wc -l` vs `ffprobe -count_frames` on camL.mp4 | equal | The ordinal rule the compositor rests on. |
+| 8 | **Judder.** The wearer says, during row 1, whether the world judders and whether HypXRland monitors keep updating | no judder | Two camera encodes now share a process with the render loop. This decides whether the fix is usable, not just correct. Retry at `--camera-size 640x480` before concluding it is not. |
+| 9 | Extrinsics sanity: point a camera at a target whose position is known, project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | lands on the target | `LENS_POSE_REFERENCE` is `GYROSCOPE`, so the origin is the IMU and an offset to the OpenXR VIEW origin may be needed. No distortion model — the frames are rectified. |
+| 10 | `jq '.video_pts_offset_ns'` | 0, since the timestamp source is `UNKNOWN`/monotonic | A large constant would mean Android rebased anyway. |
+| 11 | Doff mid-take, don again, stop | survives, or the trace says what happened | The foreground service exists for this. |
+| 12 | Thermals: two consecutive 5-minute takes, judder question on the second | no thermal notice, judder unchanged | Still the row that decides filming tier vs clip tier. |
 
-If row 2 passes, the remaining unknowns from the first checklist that were never
-reached — the axis-convention check (project a known target through the
-extrinsics; note that `LENS_POSE_REFERENCE` is `GYROSCOPE`, so the origin is the
-IMU and an offset to the VIEW origin may be needed), the PTS offset, and the
-dropped-frame count under load — all become answerable in the same session.
+Also record the headset's Horizon build: PCA is reported broken outright on some
+builds, and that is a cheaper explanation than any of the three above.
