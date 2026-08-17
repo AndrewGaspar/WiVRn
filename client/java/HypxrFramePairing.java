@@ -30,6 +30,15 @@ import java.util.List;
  * from the first pair rather than assumed, which also means the take measures
  * the rebase instead of guessing whether it happened.
  *
+ * The one assumption left, stated so that it can be argued with: the first
+ * encoded frame is taken to be the first capture. With an offset that is not
+ * yet known there is no way to prove it -- every pending capture is the same
+ * unknown constant away from the frame -- but the queue between camera and
+ * encoder starts empty, so the first buffer is consumed rather than dropped.
+ * Frames go missing under sustained load, not at the start. If that ever turns
+ * out to be wrong on a headset, every t_device_ns in the take is one frame
+ * interval early and the recorded offset says so.
+ *
  * Pure: no Android types, no clock of its own. Captures in, encoded frames in,
  * records out, in capture order.
  */
