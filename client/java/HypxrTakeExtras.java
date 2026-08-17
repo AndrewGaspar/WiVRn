@@ -16,6 +16,8 @@ import android.os.Bundle;
 final class HypxrTakeExtras
 {
 	static final String EXTRA_TAKE_ID = "hypxr-take-id";
+	/** Why this take is recording less than it was asked for, if it is. */
+	static final String EXTRA_TAKE_NOTE = "hypxr-take-note";
 
 	private HypxrTakeExtras()
 	{

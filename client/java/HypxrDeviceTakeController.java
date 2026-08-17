@@ -184,6 +184,10 @@ final class HypxrDeviceTakeController
 		Intent service = new Intent(context, HypxrDeviceTakeService.class)
 			.setAction(HypxrDeviceTakeService.ACTION_BEGIN);
 		HypxrTakeExtras.putInto(service, pendingRequest, pendingAnchor, pendingTakeId);
+		// A take that records less than it was asked for has to say so in its
+		// own record, not only in a status somebody has to have been watching.
+		if (degradedDetail != null)
+			service.putExtra(HypxrTakeExtras.EXTRA_TAKE_NOTE, degradedDetail);
 		try
 		{
 			context.startForegroundService(service);

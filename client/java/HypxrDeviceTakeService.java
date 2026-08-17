@@ -149,9 +149,13 @@ public final class HypxrDeviceTakeService extends Service
 		cameraThread.start();
 		cameraHandler = new Handler(cameraThread.getLooper());
 
+		String degraded = intent.getStringExtra(HypxrTakeExtras.EXTRA_TAKE_NOTE);
+		if (degraded != null)
+			notes.add(degraded);
+
 		if (settings.cameras)
 			openCameras();
-		else
+		else if (degraded == null)
 			notes.add("cameras were not requested for this take");
 
 		// The header is written even when no camera opened: it carries the
