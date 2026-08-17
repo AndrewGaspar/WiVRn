@@ -1118,6 +1118,17 @@ What only a headset can settle — in the order it would hurt to learn late:
 6. **Doff, system dialogs and passthrough being turned off** during a take.
    Row 15.
 
+The branch has had one adversarial read for concurrency, path safety, state
+holes and error-path leaks. It found a self-deadlock in the transfer worker
+that would have hung the client on disconnect, a take stop that finished under
+the same monitor its record writers needed, a microphone start that could race
+its own stop into `std::terminate`, a drain loop that truncated frames still in
+the encoder, note lists shared by four threads, a start that answered with the
+running take's id, a service instance that could wedge the subsystem for the
+life of the process, and a permission dialog that could leave a take waiting
+forever. All are fixed; the transfer one has a regression test where a hang is
+the failure.
+
 Known limits that are not questions:
 
 - `--mic` records only what WiVRn is already capturing. A session with the
