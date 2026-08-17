@@ -373,9 +373,24 @@ struct recorder_response
 	std::string output;
 };
 
-recorder_response recorder_command(const sd_bus_ptr & bus, const char * command)
+// What the caller asked the headset to capture. Zero is "whatever the APK was
+// built with"; the headset clamps anything else to its own bounds and reports
+// the outcome in the recording's sidecar, not in this call's answer.
+struct recorder_capture_options
 {
-	auto response = call_method(bus, "RecorderCommand", "s", command);
+	uint32_t max_width_px = 0;
+	uint32_t fps = 0;
+	uint32_t bitrate_bps = 0;
+
+	bool empty() const
+	{
+		return max_width_px == 0 and fps == 0 and bitrate_bps == 0;
+	}
+};
+
+recorder_response recorder_command(const sd_bus_ptr & bus, const char * command, const recorder_capture_options & capture = {})
+{
+	auto response = call_method(bus, "RecorderCommand", "suuu", command, capture.max_width_px, capture.fps, capture.bitrate_bps);
 
 	const char * state;
 	const char * detail;
@@ -387,10 +402,22 @@ recorder_response recorder_command(const sd_bus_ptr & bus, const char * command)
 	return {state, detail, output};
 }
 
-void recorder(const char * command)
+void recorder(const char * command, const recorder_capture_options & capture = {})
 {
 	auto bus = get_user_bus();
-	auto response = recorder_command(bus, command);
+	auto response = recorder_command(bus, command, capture);
+
+	if (not capture.empty())
+	{
+		std::cout << "requested capture:";
+		if (capture.max_width_px)
+			std::cout << " width<=" << capture.max_width_px << "px";
+		if (capture.fps)
+			std::cout << " " << capture.fps << "fps";
+		if (capture.bitrate_bps)
+			std::cout << " " << capture.bitrate_bps << "bps";
+		std::cout << " (the headset clamps these; the recording's .json sidecar has the effective values)" << std::endl;
+	}
 
 	// Stopping is asynchronous: the muxer is still finishing and the capture
 	// still carries its ".partial" name. Wait for the recorder to settle so the
@@ -646,8 +673,16 @@ int main(int argc, char ** argv)
 
 	auto recorder_command = app.add_subcommand("recorder", "Control the headset recorder");
 	recorder_command->require_subcommand(1);
-	recorder_command->add_subcommand("start", "Request a new recording")
-	        ->callback([]() { recorder("start"); });
+
+	recorder_capture_options capture;
+	auto start_command = recorder_command->add_subcommand("start", "Request a new recording")
+	                             ->callback([&]() { recorder("start", capture); });
+	start_command->add_option("--width", capture.max_width_px, "Maximum capture width in pixels; the aspect ratio of the headset's capture surface is preserved and it is never upscaled (default: the APK's built-in width)")
+	        ->check(CLI::PositiveNumber);
+	start_command->add_option("--fps", capture.fps, "Encoder frame rate (default: the APK's built-in rate)")
+	        ->check(CLI::PositiveNumber);
+	start_command->add_option("--bitrate", capture.bitrate_bps, "Encoder bit rate in bits per second (default: the APK's built-in rate)")
+	        ->check(CLI::PositiveNumber);
 	recorder_command->add_subcommand("stop", "Stop and finalize the current recording")
 	        ->callback([]() { recorder("stop"); });
 	recorder_command->add_subcommand("status", "Show recorder state")

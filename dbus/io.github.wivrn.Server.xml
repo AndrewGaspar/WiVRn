@@ -28,8 +28,17 @@
 	<interface name="io.github.wivrn.Server">
 		<method name="Disconnect"/>
 		<method name="Quit"/>
+		<!-- Capture overrides apply to a start command only, and zero means
+		     "keep the value the headset APK was built with". The headset
+		     clamps every nonzero value to its own guarded bounds and records
+		     the request next to the effective value in the recording's JSON
+		     sidecar, so a successful call is not evidence that a value was
+		     honoured. -->
 		<method name="RecorderCommand">
 			<arg type="s" name="Command" direction="in"/>
+			<arg type="u" name="MaxWidthPx" direction="in"/>
+			<arg type="u" name="Fps" direction="in"/>
+			<arg type="u" name="BitrateBps" direction="in"/>
 			<arg type="s" name="State" direction="out"/>
 			<arg type="s" name="Detail" direction="out"/>
 			<arg type="s" name="Output" direction="out"/>
