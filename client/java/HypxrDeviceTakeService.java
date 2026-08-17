@@ -814,7 +814,12 @@ public final class HypxrDeviceTakeService extends Service
 		HypxrDeviceTakeController.STATE.requestStop(stopReason);
 		if (!stopping.compareAndSet(false, true))
 			return;
-		finish(null);
+
+		// Not on the caller's thread. Finishing closes two cameras, ends two
+		// encoder streams and joins their drain threads with a five-second
+		// deadline each, and the caller here is the service's main thread --
+		// which is the thread Android watches for a service ANR.
+		new Thread(() -> finish(null), "hypxr-take-finish").start();
 	}
 
 	private synchronized void finish(Exception failure)
