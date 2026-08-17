@@ -77,6 +77,61 @@ int main()
 	assert(absurd_result.capture.fps == 240);
 	assert(absurd_result.capture.bitrate_bps == 0xffffffff);
 
+	// A device-side take rides the same control packet. Its settings must not
+	// leak into a plain recording's start, and a plain start's must not leak
+	// into a take: both sub-structures travel, and both arrive as the sender
+	// left them.
+	assert(tuned_result.take.cameras == false);
+	assert(tuned_result.take.mic == false);
+	assert(tuned_result.take.camera_width_px == 0);
+	assert(tuned_result.take.xr_time_ns == 0);
+
+	to_headset::packets take_request = to_headset::recorder_control{
+	        .request_id = 4242,
+	        .command = recorder_command_kind::take_start,
+	        .take = {
+	                .cameras = true,
+	                .mic = true,
+	                .camera_width_px = 1280,
+	                .camera_height_px = 960,
+	                .xr_time_ns = 1'234'567'890'123,
+	                .monotonic_ns = 1'234'567'890'000,
+	                .boottime_ns = 9'876'543'210'000,
+	        },
+	};
+	auto take_result = std::get<to_headset::recorder_control>(round_trip(take_request));
+	assert(take_result.request_id == 4242);
+	assert(take_result.command == recorder_command_kind::take_start);
+	assert(take_result.take.cameras);
+	assert(take_result.take.mic);
+	assert(take_result.take.camera_width_px == 1280);
+	assert(take_result.take.camera_height_px == 960);
+	// The clock anchor is the whole reason an offline composite is geometry
+	// rather than guesswork; a truncated or reordered one would be silently
+	// wrong rather than loudly broken.
+	assert(take_result.take.xr_time_ns == 1'234'567'890'123);
+	assert(take_result.take.monotonic_ns == 1'234'567'890'000);
+	assert(take_result.take.boottime_ns == 9'876'543'210'000);
+	assert(take_result.capture.max_width_px == 0);
+
+	to_headset::packets take_stop = to_headset::recorder_control{
+	        .request_id = 4243,
+	        .command = recorder_command_kind::take_stop,
+	};
+	auto take_stop_result = std::get<to_headset::recorder_control>(round_trip(take_stop));
+	assert(take_stop_result.command == recorder_command_kind::take_stop);
+	assert(not take_stop_result.take.cameras);
+	assert(not take_stop_result.take.mic);
+
+	// The take verbs are appended, so every command the deployed pair already
+	// speaks keeps the value it had.
+	static_assert(int(recorder_command_kind::start) == 0);
+	static_assert(int(recorder_command_kind::stop) == 1);
+	static_assert(int(recorder_command_kind::status) == 2);
+	static_assert(int(recorder_command_kind::take_start) == 3);
+	static_assert(int(recorder_command_kind::take_stop) == 4);
+	static_assert(int(recorder_command_kind::take_status) == 5);
+
 	from_headset::packets response = from_headset::recorder_status{
 	        .request_id = 42,
 	        .result = recorder_result::ok,
