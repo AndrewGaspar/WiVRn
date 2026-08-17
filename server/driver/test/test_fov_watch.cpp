@@ -148,6 +148,56 @@ void test_the_reference_never_follows_the_drift()
 	check(watch.reference_fov() == quest3_right_eye, "the reference is untouched by the drift");
 }
 
+void test_the_floor_only_ever_widens()
+{
+	fov_floor floor;
+	check(not floor.has_floor(), "a fresh floor has nothing to hold");
+
+	// The first fov is taken as-is: with nothing to compare against there is
+	// nothing to widen, and inventing a wider one would be a guess.
+	check(floor.widen(quest3_right_eye) == quest3_right_eye, "the first fov passes through untouched");
+	check(floor.has_floor(), "the first fov becomes the floor");
+
+	// A narrower outward angle -- the reported symptom -- is refused.
+	fov4 clipped = quest3_right_eye;
+	clipped.right = deg(49);
+	check(floor.widen(clipped) == quest3_right_eye, "a narrowed outward angle is refused");
+
+	// So is a narrowing on the negative half-angles, where outward is toward
+	// minus and a naive max would have kept the narrower value.
+	fov4 narrowed_left = quest3_right_eye;
+	narrowed_left.left = deg(-35);
+	narrowed_left.down = deg(-50);
+	check(floor.widen(narrowed_left) == quest3_right_eye, "narrowing toward zero on the negative angles is refused");
+
+	// A genuinely wider fov is adopted, on each half-angle independently.
+	fov4 wider = quest3_right_eye;
+	wider.right = deg(56);
+	wider.down = deg(-57);
+	const fov4 result = floor.widen(wider);
+	check(result.right == wider.right, "a wider outward angle is adopted");
+	check(result.down == wider.down, "a wider downward angle is adopted");
+	check(result.left == quest3_right_eye.left, "the untouched angles are left alone");
+	check(result.up == quest3_right_eye.up, "the untouched angles are left alone");
+
+	// And having adopted it, it does not give it back.
+	check(floor.widen(quest3_right_eye) == result, "the floor does not give back what it adopted");
+}
+
+void test_the_floor_ignores_nan()
+{
+	fov_floor floor;
+	floor.widen(quest3_right_eye);
+
+	fov4 broken = quest3_right_eye;
+	broken.right = std::nanf("");
+	broken.left = std::nanf("");
+	const fov4 result = floor.widen(broken);
+
+	check(result == quest3_right_eye, "a NaN half-angle leaves the floor untouched");
+	check(not std::isnan(result.right), "a NaN never becomes the floor");
+}
+
 } // namespace
 
 int main()
@@ -158,6 +208,8 @@ int main()
 	test_small_moves_stay_under_the_threshold();
 	test_divergence_is_rate_limited();
 	test_the_reference_never_follows_the_drift();
+	test_the_floor_only_ever_widens();
+	test_the_floor_ignores_nan();
 
 	if (failures)
 	{

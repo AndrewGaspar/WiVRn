@@ -19,8 +19,26 @@
 
 #include "view_list.h"
 #include "os/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "xrt_cast.h"
+
+// EXPERIMENTAL, off by default, pending a log that convicts.
+//
+// Never let the fov handed to the rest of the server be narrower, on any
+// half-angle, than the widest this connection has seen. The whole chain --
+// xrLocateViews, what the application renders, the squasher, the fov stamped on
+// the stream -- reads from the value this file publishes, so flooring it here
+// keeps all four consistent: the application renders at the widened fov, and
+// the stream is stamped with the same one. Flooring the stamp alone would be
+// wrong, since the client maps the image onto whatever fov it is told and the
+// picture would come out squeezed.
+//
+// If the periphery clip turns out to be a headset that transiently reports a
+// narrowed fov, this closes it and keeps it closed. If it turns out to be the
+// stamped pose being rotated instead, this changes nothing, which is why it is
+// off until the logs say which.
+DEBUG_GET_ONCE_BOOL_OPTION(fov_floor, "WIVRN_FOV_FLOOR", false)
 
 namespace wivrn
 {
@@ -64,6 +82,17 @@ void view_list::update_tracking(const from_headset::tracking & tracking, const c
 				        eye, delta_deg, WIVRN_FOV_ARGS(was), WIVRN_FOV_ARGS(deg));
 				break;
 			}
+		}
+
+		if (debug_get_bool_option_fov_floor())
+		{
+			const fov4 floored = fov_floors[eye].widen(seen);
+			fovs[eye] = xrt_fov{floored.left, floored.right, floored.up, floored.down};
+
+			const float widened_by = max_half_angle_delta_deg(seen, floored);
+			if (widened_by > 0.01f and fov_floor_reports[eye].observe(floored, now_ns) != fov_divergence_watch::report::none)
+				U_LOG_W("[fov] floor: eye %zu widened by %.2f deg, headset " WIVRN_FOV_FMT " -> used " WIVRN_FOV_FMT,
+				        eye, widened_by, WIVRN_FOV_ARGS(to_degrees(seen)), WIVRN_FOV_ARGS(to_degrees(floored)));
 		}
 	}
 

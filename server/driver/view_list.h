@@ -48,6 +48,10 @@ class view_list
 	// from, so it is worth knowing when it stops matching the one it started
 	// with. One watch per eye: the periphery clip is asymmetric by nature.
 	std::array<fov_divergence_watch, 2> fov_watches;
+	// Only used when WIVRN_FOV_FLOOR is set: the widest fov this connection has
+	// seen, per eye, and a rate limit for saying when it had to be applied.
+	std::array<fov_floor, 2> fov_floors;
+	std::array<fov_divergence_watch, 2> fov_floor_reports;
 
 public:
 	void update_tracking(const from_headset::tracking & tracking, const clock_offset & offset);

@@ -54,6 +54,37 @@ fov4 to_degrees(const fov4 & radians);
 #define WIVRN_FOV_FMT "L%+7.2f R%+7.2f U%+7.2f D%+7.2f"
 #define WIVRN_FOV_ARGS(deg) (deg).left, (deg).right, (deg).up, (deg).down
 
+// Keeps the widest field of view seen so far, half-angle by half-angle.
+//
+// The half-angles are signed outward from the view axis: left and down are
+// negative, right and up positive, so "widest" is the minimum on one pair and
+// the maximum on the other. Feeding a narrower fov through this never narrows
+// the result -- that is the point. A fov that only ever grows cannot leave a
+// wedge of the display uncovered, and the cost of one that is too wide is a
+// slightly lower angular pixel density, nothing more, provided the frame is
+// actually rendered at the widened value rather than merely stamped with it.
+class fov_floor
+{
+public:
+	// Returns the widened fov and records it. NaN half-angles are ignored
+	// rather than allowed to poison the accumulated maximum.
+	fov4 widen(const fov4 & seen);
+
+	bool has_floor() const
+	{
+		return have_floor;
+	}
+
+	const fov4 & floor() const
+	{
+		return accumulated;
+	}
+
+private:
+	fov4 accumulated{};
+	bool have_floor = false;
+};
+
 // Watches a fov that is supposed to hold still and reports when it does not.
 //
 // The first fov observed becomes the reference, because the question the logs

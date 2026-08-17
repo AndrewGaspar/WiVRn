@@ -61,6 +61,34 @@ fov4 to_degrees(const fov4 & radians)
 	};
 }
 
+fov4 fov_floor::widen(const fov4 & seen)
+{
+	// A NaN half-angle would win every comparison it takes part in under the
+	// wrong operator and lose every one under the right one; either way it has
+	// no business becoming the floor. Keep what we had for that half-angle.
+	const auto outward_min = [](float have, float candidate) {
+		return std::isnan(candidate) ? have : std::min(have, candidate);
+	};
+	const auto outward_max = [](float have, float candidate) {
+		return std::isnan(candidate) ? have : std::max(have, candidate);
+	};
+
+	if (not have_floor)
+	{
+		accumulated = seen;
+		have_floor = true;
+		return accumulated;
+	}
+
+	accumulated = {
+	        .left = outward_min(accumulated.left, seen.left),
+	        .right = outward_max(accumulated.right, seen.right),
+	        .up = outward_max(accumulated.up, seen.up),
+	        .down = outward_min(accumulated.down, seen.down),
+	};
+	return accumulated;
+}
+
 fov_divergence_watch::report fov_divergence_watch::observe(const fov4 & seen, int64_t now_ns, float * out_delta_deg)
 {
 	if (not have_reference)
