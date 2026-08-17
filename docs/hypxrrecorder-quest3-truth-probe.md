@@ -193,6 +193,7 @@ version hash changed:
 | Recorder control only (`1f4b5eda`) | `0x9c52e80c7d1e13a6` |
 | With list and pull (`25cc11af`) | `0x593b34ecc1a02b60` |
 | With capture settings on `recorder start` | `0x3b611d6105609e5c` |
+| With the device-side take | `0x31fb598ecb986230` |
 
 A client and a server from different sides of this change refuse each other at
 the handshake with an incompatible-version error. Deploy the APK and the host
@@ -480,6 +481,282 @@ reconnect, then record.
 
 **Rollback.** `tools/hypxrrecorder-filming-mode off` -- and a headset reboot
 clears the properties anyway. Nothing here persists.
+
+## Device-side take: passthrough cameras and raw microphone
+
+Everything above records the *streamed, composited, re-encoded* view: whatever
+Meta's compositor hands a MediaProjection virtual display. Every fidelity
+ceiling in that path — the WiVRn stream's bitrate, the network during the take,
+a second encode of an already-encoded picture, mono, no audio — is baked in at
+capture time.
+
+The device-side take records the headset's *own* sources instead, at their own
+origins, each stamped onto one timeline, and leaves composition to a host that
+has disk and time to burn. It is the device half of the architecture in
+HypXRland's `docs/openxr/research/27-full-fidelity-capture.md`; the host half
+(the composited-with-alpha overlay tap, the application audio, the pose
+telemetry) is a separate piece of work on the HypXRland side. The two tiers
+coexist: the MediaProjection recorder is still the instant-preview tier, a take
+is the filming tier, and neither one's start or stop touches the other.
+
+### Verbs
+
+```sh
+wivrnctl take-device start --cameras --mic [--camera-size 1280x960]
+# The first take ever asks for the headset camera permission, in the headset.
+wivrnctl take-device status
+wivrnctl take-device stop
+wivrnctl recorder list          # the take's files, alongside any recordings
+wivrnctl recorder pull cameras/hypxrtake-<id>-camL.mp4 --out ~/Videos/take
+```
+
+A take must be asked for at least one source; `start` with neither `--cameras`
+nor `--mic` is refused rather than producing an empty bundle that looks like a
+success. `--camera-size` needs both axes.
+
+### What a take writes
+
+All of it lands in the recorder output directory
+(`Android/data/<applicationId>/files/Movies/HypXRRecorder`), so the existing
+`recorder list` and `recorder pull` machinery transfers it unchanged. Every
+file is written to a `.partial` name and renamed when it is finished, which is
+the same signal the recorder already uses for "still being written, do not pull
+this".
+
+| File | Contents |
+|---|---|
+| `cameras/hypxrtake-<id>-camL.mp4` | left passthrough camera, H.264, at the granted size |
+| `cameras/hypxrtake-<id>-camR.mp4` | right passthrough camera |
+| `hypxrtake-<id>-cameras.jsonl` | header line, then one line per captured frame per camera |
+| `hypxrtake-<id>-mic.wav` | raw microphone PCM, 16-bit interleaved |
+| `hypxrtake-<id>-mic.json` | its sidecar |
+
+`<id>` is `YYYYMMDD-HHMMSS-mmm[-N]`, shared by every file of the take, and the
+transfer whitelist in `common/hypxr_recording_name.h` was extended to exactly
+these names — `cameras/` is a fixed literal prefix accepted on the two camera
+videos and nowhere else, so it grants no path traversal that was not there
+before. `wivrnctl recorder pull --latest` deliberately ignores take files: a
+take is several files that belong together and "the latest one" is not
+something anybody means by it.
+
+The camera record's first line is the header:
+
+```json
+{"record":"hypxrtake-cameras","record_version":1,"take":"hypxrtake-…",
+ "intrinsics":{"L":{"camera_id":"…","fx":…,"fy":…,"cx":…,"cy":…,"skew":…,
+                    "intrinsics":[…],"distortion":[…],"distortion_model":"…",
+                    "pre_correction_active_array":[…],"active_array":[…],
+                    "requested_size":[…],"effective_size":[…],"notes":[…]},"R":{…}},
+ "extrinsics_head_to_camera":{"L":{"pos":[x,y,z],"quat":[x,y,z,w],
+                                   "quat_order":"xyzw","reference":"…"},"R":{…}},
+ "timestamp_source":"REALTIME|UNKNOWN|unavailable",
+ "t_device_ns_domain":"CLOCK_BOOTTIME|CLOCK_MONOTONIC",
+ "clock_anchor":{"xr_time_ns":…,"monotonic_ns":…,"boottime_ns":…,"valid":true},
+ "t_xr_ns_available":true,"video_pts_equals_t_device_ns":false,
+ "frame_rate":30,"video_mime":"video/avc","os_version":"…",
+ "horizon_os_version":"…","notes":[…]}
+```
+
+and every later line is one frame:
+
+```json
+{"cam":"L","t_device_ns":123456789012345,"exposure_ns":4000000,"frame":7,"t_xr_ns":…}
+```
+
+A field the camera did not publish is written as JSON `null`, never as a
+plausible substitute. The header is rewritten when the take stops, so notes that
+only exist afterwards — a camera that dropped out, an encoder that produced
+nothing — are in the header a reader looks at first.
+
+### The clock question, and how it is answered
+
+This is the load-bearing part, and it is the one Meta does not document at all.
+
+Three clocks are in play:
+
+- **XrTime** is what the WiVRn client stamps every packet it streams with. The
+  client derives it from `CLOCK_MONOTONIC` through
+  `xrConvertTimespecTimeToTimeKHR` (`client/xr/instance.cpp`), which is a
+  runtime call, not promised to be the identity. It is also the timeline the
+  host's own recorded poses live on, because the server's spaces are derived
+  from exactly those packets.
+- **`CLOCK_MONOTONIC`** is what Camera2 sensor timestamps use when
+  `SENSOR_INFO_TIMESTAMP_SOURCE` is `UNKNOWN`.
+- **`CLOCK_BOOTTIME`** is what they use when it is `REALTIME`. The two differ by
+  however long the device has been suspended, which on a headset that gets
+  doffed is not a rounding error.
+
+Android is explicit about the mapping — "For camera devices implement UNKNOWN,
+the camera framework expects that the timestamp source to be
+`SYSTEM_TIME_MONOTONIC`. For camera devices implement REALTIME, … 
+`SYSTEM_TIME_BOOTTIME`"
+([AOSP `metadata_definitions.xml`](https://android.googlesource.com/platform/system/media/+/refs/heads/main/camera/docs/metadata_definitions.xml))
+— but **nothing published says which one a Quest 3 passthrough camera reports.**
+Neither of Meta's samples reads the key.
+
+So the take does not guess. The client samples all three clocks back to back on
+the network thread on its way to the take (`sample_clocks` in
+`client/scenes/stream_network.cpp`), the take records that anchor and the
+camera's declared `SENSOR_INFO_TIMESTAMP_SOURCE`, and every frame line carries
+the raw `t_device_ns` **and** the mapped `t_xr_ns`. If the mapping later turns
+out to need a correction, old takes can be re-derived from the raw numbers
+instead of being thrown away.
+
+Two consequences worth knowing before reading a take:
+
+- The microphone track needs no conversion at all. It is a tee of the client's
+  own microphone callback, so it is stamped with XrTime directly; that is what
+  `"t_device_ns_domain":"xr_time"` in `-mic.json` means.
+- The **video's** presentation timestamps are not always the sensor timestamps.
+  Android documents that it compensates the timebase when buffers go straight
+  from a `REALTIME` camera into a video encoder, which is exactly the path a
+  take uses. So join a frame line to a video frame **by order**, and use PTS
+  only as a cross-check; `video_pts_equals_t_device_ns` in the header says which
+  case a given take is.
+
+### Meta Passthrough Camera Access: what is documented, and what is not
+
+Documented, and relied on:
+
+- PCA arrived in **Horizon OS v74** and exposes **both** forward RGB cameras
+  through standard Camera2. Meta's own Camera2 sample page says the raw Camera2
+  path needs **v76+**, so treat v76 as the floor for this take.
+  ([overview](https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/),
+  [Camera2 docs](https://developers.meta.com/horizon/documentation/native/android/pca-native-documentation/),
+  [samples](https://developers.meta.com/horizon/documentation/android-apps/passthrough-camera-samples/))
+- **Passthrough must be enabled** for the API to work at all
+  ([overview](https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/)).
+  HypXRland runs an alpha-blend session, so this holds in normal use — but a
+  take started outside one will find nothing.
+- Two vendor metadata keys identify the cameras:
+  `com.meta.extra_metadata.camera_source` (always `0` for passthrough RGB) and
+  `com.meta.extra_metadata.position` (`0` leftmost, `1` rightmost, *from the
+  perspective of someone wearing the headset*)
+  ([overview](https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/)).
+  Meta's own samples disagree about the element type — the Kotlin ones construct
+  `Key(name, Int::class.java)`, the Unity one reads a one-element byte array —
+  so the take looks the tag up among `CameraCharacteristics.getKeys()` by name
+  and accepts a `Number`, a `byte[1]` or an `int[1]`. The question never has to
+  be answered.
+- Sizes are **enumerated, never assumed**. Meta says outright "do not simply
+  select the largest available resolution from the supported configurations".
+  1280×960 exists on every release with the API; v83 adds 1280×1280 and several
+  others, with a taller — still not full — field of view.
+- The performance block Meta publishes today reads 60 Hz, 20–40 ms latency,
+  1280×1280 max, ~45 MB and 1–2 % GPU per streamed camera. The 30 Hz / 40–60 ms
+  / 1280×960 figures this project was designed against were the v74-era text and
+  were edited out at v83 ([overview](https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/);
+  [v74-era snapshot](https://web.archive.org/web/20251010210149/https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/)).
+  The take's default is still 1280×960 at 30 fps, because the budget question is
+  not what the camera can produce but what an XR2 can encode twice over while it
+  is decoding and compositing the WiVRn stream.
+- Intrinsics are real. Meta's Unity sample and its Spatial Scanner showcase both
+  read `LENS_INTRINSIC_CALIBRATION` and pair it with
+  `SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE` — the pre-correction array, not
+  the plain active array — and the Scanner throws if either is null
+  ([Unity sample @ `90251538d`](https://github.com/oculus-samples/Unity-PassthroughCameraApiSamples),
+  [Spatial SDK samples](https://github.com/meta-quest/Meta-Spatial-SDK-Samples)).
+  Element order is AOSP's `[f_x, f_y, c_x, c_y, s]`, in pixels of that array, so
+  a take at a smaller size needs them scaled — which is why the take records both
+  rectangles.
+- Extrinsics are real too: "the camera configuration information includes the
+  lens position and rotation relative to the center of the HMD"
+  ([Camera2 docs](https://developers.meta.com/horizon/documentation/native/android/pca-native-documentation/)),
+  and Meta's samples compose `LENS_POSE_TRANSLATION` / `LENS_POSE_ROTATION` with
+  the head node pose. AOSP fixes the units: translation in metres, rotation as a
+  quaternion in `(x, y, z, w)` order.
+- The permission is a standard runtime permission, "same as original
+  `android.permission.CAMERA`"
+  ([Camera2 docs](https://developers.meta.com/horizon/documentation/native/android/pca-native-documentation/)).
+  Meta's two pages contradict each other about whether plain
+  `android.permission.CAMERA` is *also* required — the Camera2 page says both,
+  the overview page says either — so the manifest declares both, the take asks
+  for both in one request, and either grant is treated as permission to try.
+
+Not documented, and therefore recorded rather than assumed: which
+`SENSOR_INFO_TIMESTAMP_SOURCE` a Quest reports, which `LENS_POSE_REFERENCE` it
+reports (AOSP's enum has no "centre of the HMD" value; if it says `GYROSCOPE`
+the origin is the IMU, which is not the OpenXR VIEW origin), whether
+`LENS_DISTORTION` is populated at all, and whether a `MediaCodec` input surface
+is even an acceptable Camera2 output target on Horizon OS. That last one is the
+schedule risk: Meta's own streaming showcase serves software MJPEG rather than
+using a hardware encoder, which is weak circumstantial evidence and no more. If
+the surface is refused, the take says so in the camera's notes —
+"the camera refused a MediaCodec input surface … an ImageReader path would be
+needed on this OS" — and still writes its header, its microphone track and its
+frame timing, so the run is not wasted. The remedy is an
+`ImageReader(YUV_420_888)` path feeding `MediaCodec` ByteBuffer inputs, which
+Meta's samples demonstrate is available; it is not implemented, because a
+second, untestable encode path written on speculation is worse than one
+attended run that settles the question.
+
+Also worth knowing before an attended run: after the first install of an app
+using the camera API on a freshly flashed v74, Meta documents that the RGB
+channels can come up flipped until the device is rebooted.
+
+### How it is built, and what it deliberately does not do
+
+- **The cameras run in the recorder process**, not the immersive one, behind the
+  same private content-provider control surface the recorder already uses. Each
+  camera writes into a `MediaCodec` input surface and each codec drains on its
+  own thread. Nothing in the take can reach the frame loop.
+- **The microphone is a tee, not a second capture.** The client opens its AAudio
+  input stream in `EXCLUSIVE` sharing mode whenever the server negotiates a
+  microphone, and a second input stream in the same process is exactly the
+  contention this tree already carries a silence watchdog to survive. The tee
+  costs one relaxed atomic load per audio callback, takes the queue lock with
+  `try_lock` and drops a block rather than ever waiting, and counts what it
+  dropped into `frames_dropped`.
+  **The consequence is a real limit**: `--mic` records only what WiVRn is
+  already capturing, so a session with the microphone off produces a mic sidecar
+  that says "no microphone PCM arrived: the WiVRn microphone is not streaming in
+  this session" and an empty WAV. Opening an independent `AudioRecord` when the
+  client has no microphone stream at all would close that gap and is the obvious
+  next step; it was not written on speculation, because the failure mode it
+  risks is wedging the microphone the voice daemon depends on.
+- **WAV, not FLAC.** The track is meant to be raw device PCM. There is no FLAC
+  encoder reachable from the client process without pulling in a codec library
+  or bouncing the audio through `MediaCodec` in another process, and AAC in an
+  `.m4a` would have made the "raw PCM" claim false. `ffmpeg -i take-mic.wav
+  take-mic.flac` is a one-line step on a host that is about to run an offline
+  compositor anyway.
+- **H.264, 10 Mbit/s, 30 fps per camera by default**, overridable at build time
+  with `-Phypxr_take_camera_{width,height,frame_rate,bit_rate}`. Two encoders on
+  an XR2 that is simultaneously decoding the WiVRn stream is the budget, and it
+  is the wearer who pays for a wrong guess.
+- **A take with no cameras still writes its header.** The clock anchor and the
+  take's identity are what the microphone track and the offline compositor both
+  need, and a take nobody can place in time is not worth having.
+
+### ATTENDED CHECKLIST: device-side take
+
+Run donned, with a second person reading host output, after deploying the
+matched APK and host server pair — the protocol version changed again (see
+*Protocol compatibility*). Record the Horizon OS version, and note that PCA
+needs v74 (v76 for the raw Camera2 path this take uses) and passthrough enabled.
+
+| # | Step | Command | Expected | What a failure means |
+|---|---|---|---|---|
+| 1 | Grant | `wivrnctl take-device start --cameras --mic` | `take-device status` reports `requesting_consent`; the wearer sees Horizon's camera permission dialog and accepts; status then moves to `recording` | If no dialog appears and the detail names `v74`, this OS has no PCA — stop. If it appears and status stays `requesting_consent`, the permission Activity is not routing its result. |
+| 2 | Second take | run step 1 again after a `stop` | no dialog at all; straight to `recording` | The grant is permanent; a second prompt means the permission is being re-requested, which would interrupt the session on every take. |
+| 3 | Short take | wearer stays donned ~30 s, moves head, waves a hand through passthrough, keeps two HypXRland monitors in view with something animating, and **speaks** | — | A still take cannot show judder, rolling shutter, or a dead microphone. |
+| 4 | Stop | `wivrnctl take-device stop` | detail names the camera count, the elapsed time and the microphone frame count | A stop that reports zero microphone frames means the WiVRn microphone was not streaming (see the limit above), not that the tee is broken. |
+| 5 | Pull | `wivrnctl recorder list`, then `recorder pull` each of the five names into `~/Videos/take` | all five transfer, each with a matching digest | `cameras/…` refused means the whitelist extension did not deploy — the APK and the server are not a matched pair. |
+| 6 | Timestamps monotone | `jq -c 'select(.cam=="L") \| .t_device_ns' hypxrtake-*-cameras.jsonl \| sort -c -n && echo monotone` | prints `monotone`; same for `R` | Out-of-order sensor timestamps would break every downstream reprojection. |
+| 7 | Cadence | count lines per camera and divide by the take's length | close to the requested 30 fps | Well below it: the camera did not sustain the rate under encode load. Note the number; it is the budget answer. |
+| 8 | Intrinsics present | `jq '.intrinsics.L \| {fx,fy,cx,cy,distortion,pre_correction_active_array}' <first line>` | `fx`/`fy`/`cx`/`cy` non-null, array rectangle present | `null` intrinsics mean the offline compositor cannot project this take; record it, it is a documented unknown. |
+| 9 | Extrinsics and reference | `jq '.extrinsics_head_to_camera, .timestamp_source, .t_device_ns_domain'` | `pos`/`quat` non-null, and **write down `reference` and `timestamp_source`** | These two values are the entire clock/pose contract and nobody has published them for a Quest. This row is the point of the run. |
+| 10 | Clock sanity | compare `clock_anchor.boottime_ns - clock_anchor.monotonic_ns` against the headset's uptime-minus-awake | a plausible suspend gap | A gap of zero on a headset that has slept means one of the readings is not the clock it claims to be. |
+| 11 | Video joins | `ffprobe -show_entries frame=pkt_pts_time -select_streams v:0` on `camL.mp4`, against the L frame lines | frame counts agree; PTS matches `t_device_ns` **only** when `video_pts_equals_t_device_ns` is true | A mismatch when it is `true` means Android rebased anyway — record it and join by order. |
+| 12 | Mic audible | play `hypxrtake-<id>-mic.wav`; `jq . hypxrtake-<id>-mic.json` | the wearer's voice is audible; `frames_dropped` is 0 and `sample_rate_hz`/`channels` match the session | Nonzero `frames_dropped` means the writer could not keep up with the audio callback — note the count, it is a real-time budget number. |
+| 13 | Judder | the wearer says, during step 3, whether the world judders and whether HypXRland monitors keep updating; afterwards check the stereo invariants from the truth matrix | no judder, monitors keep updating, two eye quads with correct `imageRect` halves | **A take that produces beautiful files and a juddering wearer is a failed take.** Say so in the result, in the wearer's words, and retry with `--camera-size 640x480` before concluding the feature is unusable. |
+| 14 | Thermals | note the headset's temperature and any Horizon thermal warning after two consecutive 5-minute takes; repeat step 13's judder question on the second one | no thermal notice, judder unchanged | Meta publishes no thermal figures for PCA. Two encoders plus a decode is the heaviest thing this client has ever asked of the XR2, and a take that is fine for 30 s and not for 5 minutes is the outcome that decides whether takes are a filming tier or a clip tier. |
+| 15 | Doff | doff mid-take, wait, don again, then stop | the take survives, or its notes say the camera disconnected | Undocumented behaviour. Whatever happens is a finding. |
+| 16 | Concurrency | run `recorder start` (the MediaProjection tier) during a take | both run; both files land | They are separate lifecycles by construction; if one stops the other, that is a bug in this change. |
+
+**Rollback.** Reinstall the previous APK and restore the paired host server —
+the protocol version changed, so they move together. Nothing a take writes
+persists anywhere but the recorder output directory.
 
 ## Quest 3 truth matrix
 
