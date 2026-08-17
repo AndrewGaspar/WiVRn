@@ -7,7 +7,11 @@ import android.content.pm.PackageManager;
 import android.util.Log;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Date;
+
+import org.json.JSONObject;
 
 /**
  * The device-side take's lifecycle, kept deliberately apart from the
@@ -235,6 +239,47 @@ final class HypxrDeviceTakeController
 			STATE.stopDispatchFailed(e.toString());
 			Log.e(TAG, "cannot stop the take service", e);
 			throw e;
+		}
+	}
+
+	/**
+	 * What to say about a take that was running when this process died.
+	 *
+	 * The recorder process is a separate process precisely so that it can die
+	 * without taking the session with it, and a take that was interrupted
+	 * leaves ".partial" files behind. Coming back up claiming to be "ready"
+	 * would make those files look like a transfer that had not finished rather
+	 * than a take that never did.
+	 */
+	static synchronized void recoverState(Context context)
+	{
+		File directory = HypxrRecordingFiles.directory(context);
+		if (directory == null)
+			return;
+		File status = new File(directory, HypxrDeviceTakeService.STATUS_FILE);
+		if (!status.isFile())
+			return;
+		try
+		{
+			JSONObject json = new JSONObject(new String(Files.readAllBytes(status.toPath()), StandardCharsets.UTF_8));
+			String previousState = json.optString("state", "idle");
+			String detail = json.optString("detail", "ready");
+			String take = json.isNull("take") ? null : json.optString("take", null);
+			HypxrRecorderStateMachine.Result result = HypxrRecorderStateMachine.Result.OK;
+			if (!"idle".equals(previousState))
+			{
+				detail = "interrupted: recorder process restarted from " + previousState;
+				result = HypxrRecorderStateMachine.Result.INTERNAL_ERROR;
+			}
+			else if (detail.startsWith("failed:") || detail.startsWith("interrupted:"))
+				result = HypxrRecorderStateMachine.Result.INTERNAL_ERROR;
+			STATE.recoverIdle(detail, take, result);
+			pendingTakeId = take;
+			HypxrDeviceTakeService.writeStatus(context, STATE);
+		}
+		catch (Exception e)
+		{
+			Log.w(TAG, "cannot recover take status", e);
 		}
 	}
 

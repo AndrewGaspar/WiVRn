@@ -33,6 +33,7 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 	public boolean onCreate()
 	{
 		HypxrRecorderController.recoverState(getContext());
+		HypxrDeviceTakeController.recoverState(getContext());
 		return true;
 	}
 

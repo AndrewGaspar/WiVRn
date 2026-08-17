@@ -843,6 +843,24 @@ public final class HypxrDeviceTakeService extends Service
 			}
 		}
 
+		// Before the record is closed, not after: a capture callback that was
+		// already queued when the session stopped is the last writer, and it
+		// should find an open file rather than race the close.
+		if (cameraThread != null)
+		{
+			cameraThread.quitSafely();
+			try
+			{
+				cameraThread.join(2000);
+			}
+			catch (InterruptedException e)
+			{
+				Thread.currentThread().interrupt();
+			}
+			cameraThread = null;
+			cameraHandler = null;
+		}
+
 		// The header is rewritten now that the notes are complete: a note that
 		// only exists after the take -- a camera that dropped out, an encoder
 		// that produced nothing -- is exactly the note that matters, and the
@@ -857,13 +875,6 @@ public final class HypxrDeviceTakeService extends Service
 			Log.e(TAG, "cannot finalize the camera record", e);
 			if (failure == null)
 				failure = e;
-		}
-
-		if (cameraThread != null)
-		{
-			cameraThread.quitSafely();
-			cameraThread = null;
-			cameraHandler = null;
 		}
 
 		String detail = failure == null
