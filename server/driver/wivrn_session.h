@@ -22,6 +22,7 @@
 #include "app_pacer.h"
 #include "clock_offset.h"
 #include "compositor/compositor.h"
+#include "hypxr_transfer_pacer.h"
 #include "inplace_vector.hpp"
 #include "recenter_retry.h"
 #include "tracking_control.h"
@@ -288,13 +289,26 @@ private:
 		// Rate-limits re-pacing so an intermittent video stream cannot make the
 		// pacing flap once per chunk
 		std::chrono::steady_clock::time_point last_pace_change;
+
+		// Governs the throttled pace only. Idle transfers are not paced at all,
+		// so there is nothing to scavenge around.
+		hypxr_transfer_pacer pacer;
+		transfer_pace pace;
+		std::chrono::steady_clock::time_point last_rtt_sample;
+		std::chrono::steady_clock::time_point last_budget_log;
+		// Cleared by a getsockopt that cannot answer: the transfer then keeps
+		// the fixed sip for the rest of its life, and says so once.
+		bool rtt_available = true;
 	};
 	std::optional<recorder_transfer> transfer;
 
 	void close_recorder_transfer(bool discard_empty);
 	void finish_recorder_transfer(recorder_result result, std::string detail, uint64_t headset_size, const recorder_digest & digest, bool digest_valid);
 	void abort_recorder_transfer(const std::string & detail);
-	void send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming);
+	void send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, transfer_pace pace);
+	// Feeds the scavenger and re-paces the transfer in place when its answer
+	// changed. Only called while video is going out.
+	void update_recorder_pacing(std::chrono::steady_clock::time_point now);
 
 	// Wear state forwarded to the main process, which gates its idle inhibitor on it.
 	// wear_present is only meaningful once the headset has actually reported presence,

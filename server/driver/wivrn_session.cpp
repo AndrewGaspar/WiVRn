@@ -57,11 +57,15 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <fcntl.h>
 #include <magic_enum.hpp>
 #include <multi/comp_multi_interface.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdexcept>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
 #include <vulkan/vulkan.h>
@@ -1140,13 +1144,11 @@ void wivrn_session::operator()(to_headset::recorder_list && data)
 
 namespace
 {
-// Airtime budget for a recording transfer. While video is going out, a bulk
-// transfer must stay a trickle: small chunks with a gap between them, about
-// 400 kB/s. When nothing is being streamed, the link is ours.
-constexpr uint32_t streaming_chunk_size = 16 * 1024;
-constexpr uint32_t streaming_chunk_interval_ms = 40;
-constexpr uint32_t idle_chunk_size = 256 * 1024;
-constexpr uint32_t idle_chunk_interval_ms = 0;
+// Airtime budget for a recording transfer. When nothing is being streamed the
+// link is ours and the transfer runs back to back. While video is going out it
+// is a guest: it starts at the rate a real session was measured to tolerate and
+// the scavenger decides where to go from there.
+constexpr transfer_pace idle_pace{.chunk_size = 256 * 1024, .chunk_interval_ms = 0};
 
 // Video counts as "going out now" for this long after the last frame started
 constexpr int64_t streaming_idle_timeout_ns = 1'000'000'000;
@@ -1156,6 +1158,39 @@ constexpr auto progress_report_interval = std::chrono::milliseconds(500);
 
 // Lower bound between two pacing changes of the same transfer
 constexpr auto pace_change_interval = std::chrono::seconds(1);
+
+// The kernel re-estimates the round trip about once per round trip; sampling it
+// faster only makes the controller noisier, not quicker.
+constexpr auto rtt_sample_interval = std::chrono::seconds(1);
+
+// Lower bound between two budget lines in the log
+constexpr auto budget_log_interval = std::chrono::seconds(5);
+
+// The kernel's smoothed round trip of a TCP connection, in microseconds. Empty
+// when the transport cannot answer: not TCP, or a kernel without TCP_INFO.
+std::optional<hypxr_transfer_pacer::sample> tcp_rtt_sample(int fd)
+{
+	if (fd < 0)
+		return {};
+
+	tcp_info info{};
+	socklen_t length = sizeof(info);
+	if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0)
+		return {};
+
+	// Offsetof rather than sizeof: a kernel older than the fields we read fills
+	// in a shorter structure, and the tail would be zero rather than measured.
+	if (length < offsetof(tcp_info, tcpi_rttvar) + sizeof(info.tcpi_rttvar))
+		return {};
+
+	if (info.tcpi_rtt == 0)
+		return {};
+
+	return hypxr_transfer_pacer::sample{
+	        .srtt_us = info.tcpi_rtt,
+	        .rttvar_us = info.tcpi_rttvar,
+	};
+}
 } // namespace
 
 void wivrn_session::note_video_sent()
@@ -1217,15 +1252,71 @@ void wivrn_session::abort_recorder_transfer(const std::string & detail)
 	finish_recorder_transfer(recorder_result::internal_error, detail, 0, {}, false);
 }
 
-void wivrn_session::send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, bool streaming)
+void wivrn_session::send_recorder_pull(uint64_t request_id, const std::string & name, uint64_t offset, transfer_pace pace)
 {
 	send_control(to_headset::recorder_pull{
 	        .request_id = request_id,
 	        .name = name,
 	        .offset = offset,
-	        .chunk_size = streaming ? streaming_chunk_size : idle_chunk_size,
-	        .chunk_interval_ms = streaming ? streaming_chunk_interval_ms : idle_chunk_interval_ms,
+	        .chunk_size = pace.chunk_size,
+	        .chunk_interval_ms = pace.chunk_interval_ms,
 	});
+}
+
+void wivrn_session::update_recorder_pacing(std::chrono::steady_clock::time_point now)
+{
+	if (not transfer or not transfer->rtt_available)
+		return;
+
+	if (now - transfer->last_rtt_sample < rtt_sample_interval)
+		return;
+	transfer->last_rtt_sample = now;
+
+	const auto sample = tcp_rtt_sample(connection->control_fd());
+	if (not sample)
+	{
+		// No delay signal, no scavenger: the transfer keeps the fixed sip it
+		// started at, which is what shipped before the controller existed.
+		transfer->rtt_available = false;
+		U_LOG_I("Recorder transfer %lu: no TCP_INFO on the control connection, holding the transfer at %lu kB/s",
+		        (unsigned long)transfer->request_id,
+		        (unsigned long)(transfer->pace.rate_bytes_per_s() / 1024));
+		return;
+	}
+
+	const auto decision = transfer->pacer.update(*sample, now);
+	if (decision.pace == transfer->pace)
+		return;
+
+	// The re-pace mechanism is the same packet the transfer started with, and
+	// it costs the headset a mutex and a wakeup. One change per second is
+	// plenty for a controller that samples once per second.
+	if (now - transfer->last_pace_change < pace_change_interval)
+		return;
+
+	transfer->pace = decision.pace;
+	transfer->last_pace_change = now;
+
+	if (now - transfer->last_budget_log >= budget_log_interval)
+	{
+		transfer->last_budget_log = now;
+		U_LOG_I("Recorder transfer %lu: base %.1f ms, queuing %.1f ms, budget %lu kB/s (%lu bytes every %lu ms)",
+		        (unsigned long)transfer->request_id,
+		        decision.base_delay_us / 1000.,
+		        decision.queuing_delay_us / 1000.,
+		        (unsigned long)(decision.budget_bytes_per_s / 1024),
+		        (unsigned long)decision.pace.chunk_size,
+		        (unsigned long)decision.pace.chunk_interval_ms);
+	}
+
+	try
+	{
+		send_recorder_pull(transfer->request_id, transfer->name, transfer->position, transfer->pace);
+	}
+	catch (const std::exception & e)
+	{
+		U_LOG_W("Cannot re-pace recorder transfer: %s", e.what());
+	}
 }
 
 void wivrn_session::operator()(to_monado::recorder_pull && request)
@@ -1267,6 +1358,7 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 		return fail(recorder_result::internal_error, detail);
 	}
 
+	const auto now = std::chrono::steady_clock::now();
 	transfer = recorder_transfer{
 	        .request_id = request.request_id,
 	        .name = request.name,
@@ -1275,8 +1367,11 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 	        .position = request.offset,
 	        .total = 0,
 	        .streaming_pace = streaming,
-	        .last_report = std::chrono::steady_clock::now(),
-	        .last_pace_change = std::chrono::steady_clock::now(),
+	        .last_report = now,
+	        .last_pace_change = now,
+	        .pace = streaming ? pace_for_budget(transfer_pacing::floor_bytes_per_s) : idle_pace,
+	        .last_rtt_sample = now,
+	        .last_budget_log = now - budget_log_interval,
 	};
 
 	U_LOG_I("Recorder transfer %lu: %s from %lu (%s)",
@@ -1287,7 +1382,7 @@ void wivrn_session::operator()(to_monado::recorder_pull && request)
 
 	try
 	{
-		send_recorder_pull(request.request_id, request.name, request.offset, streaming);
+		send_recorder_pull(request.request_id, request.name, request.offset, transfer->pace);
 	}
 	catch (const std::exception & e)
 	{
@@ -1373,21 +1468,40 @@ void wivrn_session::operator()(from_headset::recorder_transfer_chunk && chunk)
 	// A session can start in the middle of a transfer. Re-pace in place rather
 	// than letting a full-rate download fight the video stream for airtime.
 	const bool streaming = is_streaming();
-	if (streaming != transfer->streaming_pace and now - transfer->last_pace_change >= pace_change_interval)
+	if (streaming != transfer->streaming_pace)
 	{
-		transfer->streaming_pace = streaming;
-		transfer->last_pace_change = now;
-		U_LOG_I("Recorder transfer %lu re-paced: %s",
-		        (unsigned long)transfer->request_id,
-		        streaming ? "throttled, session started streaming" : "full rate, streaming stopped");
-		try
+		if (now - transfer->last_pace_change >= pace_change_interval)
 		{
-			send_recorder_pull(transfer->request_id, transfer->name, transfer->position, streaming);
+			transfer->streaming_pace = streaming;
+			transfer->last_pace_change = now;
+			if (streaming)
+			{
+				// The safe rate is known, the right one is not: drop to the
+				// floor now and let the scavenger earn its way back up.
+				transfer->pacer.restart();
+				transfer->last_rtt_sample = now;
+				transfer->pace = pace_for_budget(transfer_pacing::floor_bytes_per_s);
+			}
+			else
+			{
+				transfer->pace = idle_pace;
+			}
+			U_LOG_I("Recorder transfer %lu re-paced: %s",
+			        (unsigned long)transfer->request_id,
+			        streaming ? "throttled, session started streaming" : "full rate, streaming stopped");
+			try
+			{
+				send_recorder_pull(transfer->request_id, transfer->name, transfer->position, transfer->pace);
+			}
+			catch (const std::exception & e)
+			{
+				U_LOG_W("Cannot re-pace recorder transfer: %s", e.what());
+			}
 		}
-		catch (const std::exception & e)
-		{
-			U_LOG_W("Cannot re-pace recorder transfer: %s", e.what());
-		}
+	}
+	else if (streaming)
+	{
+		update_recorder_pacing(now);
 	}
 
 	if (now - transfer->last_report >= progress_report_interval)
