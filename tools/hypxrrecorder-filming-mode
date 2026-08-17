@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Arm the Quest's capture surface before filming with HypXRRecorder.
+#
+# Meta's capture stack is configured through debug system properties. They are
+# settable only from the ADB shell UID, they do not survive a headset reboot,
+# and they are read when a capture starts -- so arm a preset first, then start
+# the recording.
+#
+# Whether the MediaProjection path HypXRRecorder uses honours these properties
+# at all is exactly what the attended characterization run in
+# docs/hypxrrecorder-quest3-truth-probe.md decides. This script only arms them
+# and reports what the headset read back; it never records, installs, or talks
+# to WiVRn.
+#
+# This script writes nothing outside the debug.oculus.* namespace.
+
+adb_bin=${HYPXRRECORDER_ADB:-adb}
+serial=${ANDROID_SERIAL:-}
+dry_run=0
+
+# The full set of properties this script owns. Every preset writes all of them
+# so the armed state never depends on what a previous run left behind.
+#
+# Documented defaults (Meta, "Configure Android System Properties on Meta
+# Quest"): capture.width 1024, capture.height 1024, capture.bitrate 5000000,
+# fullRateCapture 0. capture.fps and screenCaptureEye are not in Meta's
+# property table; they are community-reported, and screenCaptureEye is the one
+# that is said to take 0 (left eye), 1 (right eye) or 2 (both eyes, packed
+# side by side).
+props=(
+	debug.oculus.screenCaptureEye
+	debug.oculus.capture.width
+	debug.oculus.capture.height
+	debug.oculus.capture.fps
+	debug.oculus.capture.bitrate
+	debug.oculus.fullRateCapture
+)
+
+declare -A defaults=(
+	[debug.oculus.screenCaptureEye]="0 (left eye), community-reported"
+	[debug.oculus.capture.width]="1024"
+	[debug.oculus.capture.height]="1024"
+	[debug.oculus.capture.fps]="unspecified, community-reported"
+	[debug.oculus.capture.bitrate]="5000000"
+	[debug.oculus.fullRateCapture]="0"
+)
+
+usage()
+{
+	cat <<'EOF'
+usage: hypxrrecorder-filming-mode [options] {show|hd|stereo|off}
+
+Presets, all of which write every property this script owns:
+
+  stereo   Both eyes, packed side by side, 3840x1920 (2:1).
+           screenCaptureEye=2 capture.width=3840 capture.height=1920
+  hd       One eye, 1920x1920. A Quest 3 eye view is close to square
+           (per-eye panel 2064x2208), and 1920x1920 is the same pixel
+           count per eye as the stereo preset, so the two presets put a
+           comparable encode load on the XR2.
+           screenCaptureEye=0 capture.width=1920 capture.height=1920
+  off      Clear every property back to the platform default. This is what
+           a headset reboot does; use it to roll back after filming.
+  show     Print the current value of every property, and change nothing.
+
+Options:
+  -s, --serial SERIAL      ADB serial to talk to (default: $ANDROID_SERIAL,
+                           or the only connected device)
+      --source-bitrate BPS Set debug.oculus.capture.bitrate instead of
+                           clearing it (presets only)
+      --source-fps FPS     Set debug.oculus.capture.fps instead of clearing
+                           it (presets only)
+      --full-rate 0|1      Set debug.oculus.fullRateCapture (presets only,
+                           default 0 = the documented default)
+  -n, --dry-run            Print what would be set, set nothing
+  -h, --help               This text
+
+The properties are cleared by a headset reboot. Nothing here is persistent,
+and nothing here survives the battery running out mid-shoot.
+EOF
+}
+
+die()
+{
+	echo "hypxrrecorder-filming-mode: $*" >&2
+	exit 1
+}
+
+adb_cmd()
+{
+	if [[ -n "$serial" ]]; then
+		"$adb_bin" -s "$serial" "$@"
+	else
+		"$adb_bin" "$@"
+	fi
+}
+
+require_device()
+{
+	command -v "$adb_bin" >/dev/null 2>&1 ||
+		die "adb is not on PATH (set HYPXRRECORDER_ADB to point at it)"
+
+	local -a online=()
+	local line
+	while read -r line; do
+		online+=("$line")
+	done < <("$adb_bin" devices | awk 'NR > 1 && $2 == "device" { print $1 }')
+
+	if [[ ${#online[@]} -eq 0 ]]; then
+		die "no ADB device is connected and authorized"
+	fi
+
+	if [[ -n "$serial" ]]; then
+		local found=0 candidate
+		for candidate in "${online[@]}"; do
+			[[ "$candidate" == "$serial" ]] && found=1
+		done
+		[[ $found -eq 1 ]] || die "device $serial is not connected and authorized"
+	elif [[ ${#online[@]} -gt 1 ]]; then
+		die "several devices are connected (${online[*]}); pass --serial"
+	else
+		serial=${online[0]}
+	fi
+
+	echo "device: $serial"
+}
+
+get_prop()
+{
+	# The trailing carriage return the Android shell adds would otherwise end
+	# up inside the value and break every comparison below.
+	adb_cmd shell getprop "$1" | tr -d '\r'
+}
+
+set_prop()
+{
+	local name=$1 value=$2
+
+	case "$name" in
+	debug.oculus.*) ;;
+	*) die "refusing to write $name: this script only touches debug.oculus.*" ;;
+	esac
+
+	if [[ $dry_run -eq 1 ]]; then
+		printf '  would set %-32s = %s\n' "$name" "${value:-<default>}"
+		return 0
+	fi
+
+	if [[ -z "$value" ]]; then
+		# adb joins its arguments into one command line, so an empty argument
+		# would vanish before the device shell sees it. Quoting it on the
+		# device is what clears the property, which is the only "unset" the
+		# property service offers.
+		adb_cmd shell setprop "$name" '""'
+	else
+		adb_cmd shell setprop "$name" "$value"
+	fi
+}
+
+report_prop()
+{
+	local name=$1 expected=$2 actual
+	actual=$(get_prop "$name")
+
+	if [[ -z "$actual" ]]; then
+		printf '  %-32s = <default: %s>\n' "$name" "${defaults[$name]}"
+	else
+		printf '  %-32s = %s\n' "$name" "$actual"
+	fi
+
+	if [[ "$expected" != "-" && "$actual" != "$expected" ]]; then
+		echo "  WARNING: $name reads back as '${actual:-<empty>}', not '${expected:-<empty>}'" >&2
+		return 1
+	fi
+	return 0
+}
+
+show()
+{
+	local name
+	echo "current capture properties:"
+	for name in "${props[@]}"; do
+		report_prop "$name" "-" || true
+	done
+}
+
+apply()
+{
+	local header=$1
+	shift
+	local eye=$1 width=$2 height=$3 fps=$4 bitrate=$5 full_rate=$6
+	local -a values=("$eye" "$width" "$height" "$fps" "$bitrate" "$full_rate")
+	local index name mismatches=0
+
+	for index in "${!props[@]}"; do
+		set_prop "${props[$index]}" "${values[$index]}"
+	done
+
+	if [[ $dry_run -eq 1 ]]; then
+		return 0
+	fi
+
+	echo "$header"
+	for index in "${!props[@]}"; do
+		name=${props[$index]}
+		report_prop "$name" "${values[$index]}" || mismatches=$((mismatches + 1))
+	done
+
+	if [[ $mismatches -gt 0 ]]; then
+		die "$mismatches of ${#props[@]} properties did not take; the ADB shell may not be allowed to set them on this build"
+	fi
+}
+
+source_bitrate=""
+source_fps=""
+full_rate="0"
+preset=""
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	-s | --serial)
+		[[ $# -ge 2 ]] || die "--serial needs a value"
+		serial=$2
+		shift 2
+		;;
+	--source-bitrate)
+		[[ $# -ge 2 ]] || die "--source-bitrate needs a value"
+		source_bitrate=$2
+		shift 2
+		;;
+	--source-fps)
+		[[ $# -ge 2 ]] || die "--source-fps needs a value"
+		source_fps=$2
+		shift 2
+		;;
+	--full-rate)
+		[[ $# -ge 2 ]] || die "--full-rate needs a value"
+		full_rate=$2
+		shift 2
+		;;
+	-n | --dry-run)
+		dry_run=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-*)
+		die "unknown option $1 (try --help)"
+		;;
+	*)
+		[[ -z "$preset" ]] || die "give one preset, not '$preset' and '$1'"
+		preset=$1
+		shift
+		;;
+	esac
+done
+
+[[ -n "$preset" ]] || {
+	usage >&2
+	exit 2
+}
+
+case "$full_rate" in
+0 | 1) ;;
+*) die "--full-rate takes 0 or 1" ;;
+esac
+
+for value in "$source_bitrate" "$source_fps"; do
+	[[ -z "$value" || "$value" =~ ^[0-9]+$ ]] || die "'$value' is not a number"
+done
+
+require_device
+
+case "$preset" in
+show)
+	show
+	;;
+stereo)
+	echo "arming stereo filming mode: both eyes, 3840x1920 side by side"
+	apply "armed capture properties:" 2 3840 1920 "$source_fps" "$source_bitrate" "$full_rate"
+	;;
+hd)
+	echo "arming hd filming mode: one eye, 1920x1920"
+	apply "armed capture properties:" 0 1920 1920 "$source_fps" "$source_bitrate" "$full_rate"
+	;;
+off)
+	echo "clearing filming mode: every capture property back to the platform default"
+	apply "capture properties after clearing:" "" "" "" "" "" ""
+	;;
+*)
+	die "unknown preset '$preset' (expected show, hd, stereo or off)"
+	;;
+esac
+
+if [[ "$preset" != "show" ]]; then
+	cat <<'EOF'
+
+These properties are cleared by a headset reboot, and they are read when a
+capture starts: arm before "wivrnctl recorder start", not after. Roll back with
+"hypxrrecorder-filming-mode off".
+EOF
+fi
