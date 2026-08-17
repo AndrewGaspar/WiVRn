@@ -527,6 +527,14 @@ gboolean headset_connected_incorrect_pin(void *)
 
 gboolean headset_connected(gint fd, GIOCondition condition, gpointer user_data)
 {
+	// The listener and mDNS go live before on_name_acquired() has created
+	// `children`. A headset whose connect attempt is already pending when the
+	// main loop starts dispatches this source first and used to crash on the
+	// null. Leave the connection in the backlog and let a later dispatch,
+	// after the name is acquired, accept it.
+	if (not children)
+		return G_SOURCE_CONTINUE;
+
 	assert(server_watch == 0);
 	assert(not children->running());
 	assert(not connection_thread);
