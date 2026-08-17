@@ -128,4 +128,39 @@ public class HypxrRecorderStateMachineTest
 		assertEquals("recording; stop dispatch failed: service unavailable", state.detail());
 		assertEquals("capture.mp4.partial", state.output());
 	}
+
+	@Test
+	public void anOutputCanBeNamedBeforeThereIsAFile()
+	{
+		// A device-side take is named when it is asked for, so that the client
+		// can write its microphone files in another process under the same
+		// name -- including while the wearer is still answering a permission
+		// dialog.
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		assertTrue(state.requestStart());
+		state.setOutput("hypxrtake-20260817-101112-004");
+		assertEquals(HypxrRecorderStateMachine.State.REQUESTING_CONSENT, state.state());
+		assertEquals("hypxrtake-20260817-101112-004", state.output());
+
+		assertTrue(state.consentResult(true));
+		assertEquals("hypxrtake-20260817-101112-004", state.output());
+	}
+
+	@Test
+	public void anExplanationCanChangeWithoutTheStateChanging()
+	{
+		// A take that starts with fewer sources than were asked for is still
+		// starting; the reason a source is missing must survive to the host.
+		HypxrRecorderStateMachine state = new HypxrRecorderStateMachine();
+		assertTrue(state.requestStart());
+		assertTrue(state.consentResult(true));
+		assertEquals(HypxrRecorderStateMachine.State.STARTING, state.state());
+
+		state.setDetail("camera permission was not granted; recording the microphone only");
+		assertEquals(HypxrRecorderStateMachine.State.STARTING, state.state());
+		assertEquals("camera permission was not granted; recording the microphone only", state.detail());
+
+		state.setDetail(null);
+		assertEquals("camera permission was not granted; recording the microphone only", state.detail());
+	}
 }

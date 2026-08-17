@@ -13,6 +13,12 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 	static final String METHOD_START = "start";
 	static final String METHOD_STOP = "stop";
 	static final String METHOD_STATUS = "status";
+	// The device-side take is a second, independent lifecycle behind the same
+	// private control surface: same process, same output directory, its own
+	// state. Neither set of verbs touches the other's recording.
+	static final String METHOD_TAKE_START = "take-start";
+	static final String METHOD_TAKE_STOP = "take-stop";
+	static final String METHOD_TAKE_STATUS = "take-status";
 	static final String KEY_RESULT = "result";
 	static final String KEY_STATE = "state";
 	static final String KEY_DETAIL = "detail";
@@ -40,6 +46,9 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 
 		try
 		{
+			if (METHOD_TAKE_START.equals(method) || METHOD_TAKE_STOP.equals(method) || METHOD_TAKE_STATUS.equals(method))
+				return take(method, extras);
+
 			if (METHOD_START.equals(method))
 			{
 				if (!HypxrRecorderController.startFromControl(getContext(), HypxrCaptureExtras.fromBundle(extras)))
@@ -61,6 +70,27 @@ public final class HypxrRecorderControlProvider extends ContentProvider
 		{
 			return response(RESULT_INTERNAL_ERROR, e.toString());
 		}
+	}
+
+	private Bundle take(String method, Bundle extras)
+	{
+		if (METHOD_TAKE_START.equals(method))
+		{
+			boolean started = HypxrDeviceTakeController.startFromControl(getContext(),
+				HypxrTakeExtras.requestFromBundle(extras), HypxrTakeExtras.anchorFromBundle(extras));
+			if (!started)
+			{
+				HypxrRecorderStateMachine.Snapshot snapshot = HypxrDeviceTakeController.STATE.snapshot();
+				int result = resultCode(snapshot.result);
+				return response(result == RESULT_OK ? RESULT_REJECTED : result, snapshot.detail, snapshot);
+			}
+		}
+		else if (METHOD_TAKE_STOP.equals(method))
+			HypxrDeviceTakeController.stopFromControl(getContext());
+
+		HypxrRecorderStateMachine.Snapshot snapshot = HypxrDeviceTakeController.STATE.snapshot();
+		int result = METHOD_TAKE_STATUS.equals(method) ? resultCode(snapshot.result) : RESULT_OK;
+		return response(result, snapshot.detail, snapshot);
 	}
 
 	private static int resultCode(HypxrRecorderStateMachine.Result result)

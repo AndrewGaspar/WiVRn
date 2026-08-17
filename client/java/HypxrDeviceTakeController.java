@@ -1,0 +1,246 @@
+package org.meumeu.wivrn;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.util.Log;
+
+import java.io.File;
+import java.util.Date;
+
+/**
+ * The device-side take's lifecycle, kept deliberately apart from the
+ * MediaProjection recorder's.
+ *
+ * The two record different things from different sources and either can run
+ * without the other, so they have their own state machines and neither one's
+ * stop touches the other. What they do share is the output directory and the
+ * transfer machinery, which is the whole point: a take is just more files the
+ * host already knows how to pull.
+ *
+ * The take id is chosen here, before anything can go wrong, and returned to the
+ * caller straight away. The native client needs it to name the microphone files
+ * it writes in its own process, and it needs it at the moment it asks for the
+ * take -- not after a permission dialog the wearer may take a minute to answer.
+ */
+final class HypxrDeviceTakeController
+{
+	static final HypxrRecorderStateMachine STATE = new HypxrRecorderStateMachine();
+	static final int PERMISSION_REQUEST = 0x4859;
+	private static final String TAG = "HypxrTake";
+
+	/** The take being started or recorded, and what it was asked to record. */
+	private static String pendingTakeId;
+	private static HypxrTakeRequest pendingRequest = HypxrTakeRequest.NONE;
+	private static HypxrClockAnchor pendingAnchor = HypxrClockAnchor.NONE;
+	private static boolean promptedForPermission;
+
+	private HypxrDeviceTakeController()
+	{
+	}
+
+	static boolean enabled(Context context)
+	{
+		return HypxrRecorderController.enabled(context);
+	}
+
+	/**
+	 * What the OS says about the passthrough camera permissions.
+	 *
+	 * getPermissionInfo is what tells "not granted" apart from "this OS has
+	 * never heard of it": checkSelfPermission answers DENIED for both, and a
+	 * take that reported a denial the wearer never saw would send someone
+	 * hunting through Horizon's settings for a toggle that does not exist.
+	 * Passthrough Camera Access arrived in Horizon OS v74, so an OS without the
+	 * permission has no passthrough cameras to open either.
+	 */
+	static HypxrTakePermission.State permissionState(Context context)
+	{
+		PackageManager packages = context.getPackageManager();
+		try
+		{
+			packages.getPermissionInfo(HypxrTakePermission.PERMISSION, 0);
+		}
+		catch (PackageManager.NameNotFoundException e)
+		{
+			return HypxrTakePermission.State.UNSUPPORTED;
+		}
+		catch (RuntimeException e)
+		{
+			Log.w(TAG, "cannot query " + HypxrTakePermission.PERMISSION, e);
+			return HypxrTakePermission.State.UNSUPPORTED;
+		}
+
+		// Either grant is enough to try: Meta's two documents disagree about
+		// which one PCA actually enforces, so refusing on the stricter reading
+		// would refuse takes that would have worked.
+		for (String permission: HypxrTakePermission.PERMISSIONS)
+		{
+			if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+				return HypxrTakePermission.State.GRANTED;
+		}
+		return HypxrTakePermission.State.MISSING;
+	}
+
+	/** The take id of the current or most recent take, or null. */
+	static synchronized String takeId()
+	{
+		return pendingTakeId;
+	}
+
+	static synchronized boolean startFromControl(Context context, HypxrTakeRequest request, HypxrClockAnchor anchor)
+	{
+		HypxrRecorderStateMachine.State current = STATE.state();
+		if (current != HypxrRecorderStateMachine.State.IDLE)
+			return current != HypxrRecorderStateMachine.State.STOPPING;
+		if (!request.cameras && !request.mic)
+		{
+			STATE.failed("a take must record at least one of the cameras and the microphone", null);
+			return false;
+		}
+		if (!STATE.requestStart())
+			return false;
+
+		File directory = HypxrRecordingFiles.directory(context);
+		if (directory == null)
+		{
+			STATE.failed("external Movies directory unavailable", null);
+			return false;
+		}
+
+		promptedForPermission = false;
+		pendingRequest = request;
+		pendingAnchor = anchor;
+		pendingTakeId = HypxrTakeFiles.stem(directory, new Date());
+		STATE.setOutput(pendingTakeId);
+
+		return proceed(context);
+	}
+
+	/**
+	 * Decide what the permission allows and act on it. Called when the take is
+	 * requested, and again once the wearer has answered the dialog.
+	 */
+	private static synchronized boolean proceed(Context context)
+	{
+		HypxrTakePermission.Decision decision = HypxrTakePermission.decide(
+			pendingRequest.cameras, pendingRequest.mic, permissionState(context), promptedForPermission);
+		Log.i(TAG, "take " + pendingTakeId + " " + pendingRequest + " -> " + decision);
+
+		switch (decision.action)
+		{
+			case PROMPT:
+				promptedForPermission = true;
+				STATE.setDetail(decision.detail);
+				return requestPermission(context);
+			case FAIL:
+				STATE.cancelStart(decision.detail);
+				return false;
+			case WITHOUT_CAMERAS:
+				// The request is rewritten rather than annotated: everything
+				// downstream reads the request, and a take that still claims to
+				// want cameras it cannot open would go looking for them.
+				pendingRequest = new HypxrTakeRequest(false, pendingRequest.mic,
+					pendingRequest.cameraWidthPx, pendingRequest.cameraHeightPx);
+				return begin(context, decision.detail);
+			case PROCEED:
+			default:
+				return begin(context, null);
+		}
+	}
+
+	private static boolean requestPermission(Context context)
+	{
+		Intent prompt = new Intent(context, HypxrTakePermissionActivity.class)
+			.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+		try
+		{
+			context.startActivity(prompt);
+			return true;
+		}
+		catch (RuntimeException e)
+		{
+			STATE.cancelStart("camera permission prompt failed: " + e);
+			Log.e(TAG, "cannot launch the camera permission activity", e);
+			return false;
+		}
+	}
+
+	private static boolean begin(Context context, String degradedDetail)
+	{
+		// The state machine's consent step is the permission dialog. A take
+		// that did not need one still passes through it, so that there is one
+		// path into STARTING and one meaning for every state the host sees.
+		if (STATE.state() == HypxrRecorderStateMachine.State.REQUESTING_CONSENT)
+			STATE.consentResult(true);
+		if (degradedDetail != null)
+			STATE.setDetail(degradedDetail);
+
+		Intent service = new Intent(context, HypxrDeviceTakeService.class)
+			.setAction(HypxrDeviceTakeService.ACTION_BEGIN);
+		HypxrTakeExtras.putInto(service, pendingRequest, pendingAnchor, pendingTakeId);
+		try
+		{
+			context.startForegroundService(service);
+			return true;
+		}
+		catch (RuntimeException e)
+		{
+			STATE.failed("take service start failed: " + e, pendingTakeId);
+			Log.e(TAG, "cannot start the take service", e);
+			return false;
+		}
+	}
+
+	/** Called by the permission Activity once the wearer has answered. */
+	static synchronized boolean handlePermissionResult(Activity activity, int requestCode)
+	{
+		if (requestCode != PERMISSION_REQUEST)
+			return false;
+		if (STATE.state() != HypxrRecorderStateMachine.State.REQUESTING_CONSENT)
+		{
+			Log.w(TAG, "camera permission result with no take waiting for it");
+			return true;
+		}
+		proceed(activity);
+		return true;
+	}
+
+	static synchronized void stopFromControl(Context context)
+	{
+		if (!STATE.requestStop("host-command"))
+			return;
+		dispatchStop(context, "host-command");
+	}
+
+	static void stop(Context context, String reason)
+	{
+		if (!STATE.requestStop(reason))
+			return;
+		dispatchStop(context, reason);
+	}
+
+	private static void dispatchStop(Context context, String reason)
+	{
+		Intent service = new Intent(context, HypxrDeviceTakeService.class)
+			.setAction(HypxrDeviceTakeService.ACTION_END)
+			.putExtra(HypxrDeviceTakeService.EXTRA_STOP_REASON, reason);
+		try
+		{
+			context.startService(service);
+		}
+		catch (RuntimeException e)
+		{
+			STATE.stopDispatchFailed(e.toString());
+			Log.e(TAG, "cannot stop the take service", e);
+			throw e;
+		}
+	}
+
+	static String status()
+	{
+		HypxrRecorderStateMachine.Snapshot snapshot = STATE.snapshot();
+		return "state=" + snapshot.state.name().toLowerCase() + " detail=" + snapshot.detail;
+	}
+}

@@ -50,6 +50,29 @@ public class MainActivity extends android.app.NativeActivity
 		return getContentResolver().call(uri, method, null, extras);
 	}
 
+	// The device-side take: the headset's own passthrough cameras and raw
+	// microphone. The camera arguments are only read for a start; the three
+	// clock readings are sampled by the client immediately before this call and
+	// are what lets the take convert Camera2's sensor timestamps into the
+	// XrTime the client stamps its streamed packets with.
+	public android.os.Bundle hypxrDeviceTake(int command, boolean cameras, boolean mic, int cameraWidth, int cameraHeight,
+	                                         long xrTimeNs, long monotonicNs, long boottimeNs)
+	{
+		String method;
+		switch (command)
+		{
+			case 0: method = HypxrRecorderControlProvider.METHOD_TAKE_START; break;
+			case 1: method = HypxrRecorderControlProvider.METHOD_TAKE_STOP; break;
+			case 2: method = HypxrRecorderControlProvider.METHOD_TAKE_STATUS; break;
+			default: throw new IllegalArgumentException("unknown take command " + command);
+		}
+		android.net.Uri uri = android.net.Uri.parse("content://" + getPackageName() + ".hypxrrecorder.control");
+		android.os.Bundle extras = HypxrTakeExtras.toBundle(
+			new HypxrTakeRequest(cameras, mic, cameraWidth, cameraHeight),
+			new HypxrClockAnchor(xrTimeNs, monotonicNs, boottimeNs));
+		return getContentResolver().call(uri, method, null, extras);
+	}
+
 	private android.content.BroadcastReceiver BatteryInfoReceiver = null;
 
 	@Override

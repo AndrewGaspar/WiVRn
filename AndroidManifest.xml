@@ -26,6 +26,27 @@
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Meta Passthrough Camera Access, for the device-side take. Meta's two
+         documents disagree about which permission PCA enforces: the Camera2
+         page says both android.permission.CAMERA and the Horizon one are
+         needed, the overview page says either will do. Every Meta sample
+         declares both, so this does too, and the take treats either grant as
+         permission to try.
+         https://developers.meta.com/horizon/documentation/native/android/pca-native-documentation/
+         https://developers.meta.com/horizon/documentation/native/android/pca-native-overview/
+         The camera features are required="false" on purpose: this client is not
+         a Quest-only app the way Meta's sample is, and a headset without
+         passthrough cameras must still be able to install it. A take on such a
+         headset finds no passthrough camera and says so. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="horizonos.permission.HEADSET_CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera2.full" android:required="false" />
+    <!-- Only enforced from API 34, and this client targets 32; declared so the
+         take's foreground service keeps working when that target moves. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
     <!-- Allow network access -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -106,6 +127,28 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection"
             android:process=":hypxrrecorder"
+            tools:ignore="MissingClass" />
+
+        <!-- The device-side take. Same process as the MediaProjection
+             recorder, deliberately not the immersive one: the take must not be
+             able to reach the frame loop even by accident. -->
+        <service
+            android:name="org.meumeu.wivrn.HypxrDeviceTakeService"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:exported="false"
+            android:foregroundServiceType="camera"
+            android:process=":hypxrrecorder"
+            tools:ignore="MissingClass" />
+
+        <activity
+            android:name="org.meumeu.wivrn.HypxrTakePermissionActivity"
+            android:enabled="@bool/hypxr_recorder_probe_enabled"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:finishOnTaskLaunch="true"
+            android:process=":hypxrrecorder"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             tools:ignore="MissingClass" />
 
         <provider

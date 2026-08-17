@@ -151,6 +151,29 @@ final class HypxrRecorderStateMachine
 			output = path;
 	}
 
+	/**
+	 * Name the output before there is a file, so a caller that has to wait --
+	 * for a consent dialog, for a permission -- still learns what to wait for.
+	 * A device-side take needs this: its identity is chosen when it is asked
+	 * for, and the client writes the take's microphone files in another process
+	 * using that same name.
+	 */
+	synchronized void setOutput(String path)
+	{
+		output = path;
+	}
+
+	/**
+	 * Replace the explanation without moving the state. Used when a take starts
+	 * with fewer sources than were asked for: the state is still "starting",
+	 * but the reason a source is missing must not be lost.
+	 */
+	synchronized void setDetail(String reason)
+	{
+		if (reason != null)
+			detail = reason;
+	}
+
 	synchronized State state()
 	{
 		return state;
