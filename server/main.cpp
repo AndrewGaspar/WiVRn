@@ -1038,7 +1038,7 @@ const char * recorder_error_name(recorder_result result)
 	}
 }
 
-gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocation * invocation, const gchar * command, gpointer user_data)
+gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocation * invocation, const gchar * command, guint max_width_px, guint fps, guint bitrate_bps, gpointer user_data)
 {
 	if (not recorder_reachable(invocation))
 		return G_SOURCE_CONTINUE;
@@ -1055,6 +1055,21 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 	{
 		g_dbus_method_invocation_return_dbus_error(
 		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "recorder command must be start, stop, or status");
+		return G_SOURCE_CONTINUE;
+	}
+
+	// Capture settings are chosen for one recording, when it starts. Silently
+	// dropping them on a stop or a status would let a caller believe a running
+	// capture had been retuned.
+	const recorder_capture_request capture{
+	        .max_width_px = max_width_px,
+	        .fps = fps,
+	        .bitrate_bps = bitrate_bps,
+	};
+	if (*command_kind != recorder_command_kind::start and (capture.max_width_px or capture.fps or capture.bitrate_bps))
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidRecorderCommand", "capture settings can only be given to a start command");
 		return G_SOURCE_CONTINUE;
 	}
 
@@ -1086,7 +1101,7 @@ gboolean on_handle_recorder_command(WivrnServer * skeleton, GDBusMethodInvocatio
 	        });
 	try
 	{
-		wivrn_ipc_socket_main_loop->send(to_headset::recorder_control{.request_id = request_id, .command = *command_kind});
+		wivrn_ipc_socket_main_loop->send(to_headset::recorder_control{.request_id = request_id, .command = *command_kind, .capture = capture});
 	}
 	catch (const std::exception & e)
 	{
