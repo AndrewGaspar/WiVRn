@@ -38,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace wivrn
 {
@@ -132,6 +133,16 @@ private:
 	std::unique_ptr<hypxr_take_capture> take_capture;
 	uint64_t take_frame_index = 0;
 	bool take_capture_refused = false;
+	// The one case where manifest.overlay.alpha would not be true is noted
+	// once per take, not once per frame.
+	bool take_alpha_warned = false;
+
+	// Small stable ids for the swapchains a take's quad records point at. An
+	// OpenXR swapchain has no identity that survives leaving the compositor,
+	// so one is invented here, in order of first appearance within the take.
+	std::unordered_map<const void *, uint32_t> take_swapchain_ids;
+	uint32_t take_next_swapchain_id = 1;
+	uint32_t take_swapchain_id(const void *);
 
 	// Attaches to or detaches from the running take and, when it is
 	// recording, writes one capture dispatch into cmd. Returns whether this

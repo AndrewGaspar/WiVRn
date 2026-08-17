@@ -36,6 +36,27 @@ namespace
 // anyway (see docs/hypxrtake-host-capture.md).
 constexpr uint32_t encoder_threads = 8;
 
+// What the composited eye buffer actually carries. Read out of the blend
+// pipeline rather than assumed, because the offline compositor gets it visibly
+// wrong either way and cannot tell from the pixels:
+//
+//   - The squash path runs monado's layer.comp, whose accumulator starts at
+//     (0,0,0,0) and blends `accum.rgb = accum.rgb * (1 - src.a) + src.rgb` --
+//     Porter-Duff OVER written in premultiplied form. A layer that declared
+//     itself unpremultiplied is multiplied by its own alpha on the way in
+//     (layer.comp's `mix(accum.rgb, rgba.rgb, rgba.a)` branch). The result is
+//     never divided by accum.a, so it is premultiplied, unconditionally.
+//   - The fast path forwards the application's own image, and OpenXR's default
+//     -- XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT unset -- is
+//     premultiplied. Where the bit is unset there is nothing to convert.
+//   - The client says the same thing out loud: reprojection.glsl divides the
+//     received colour by its alpha (`outColor.rgb /= outColor.a`) before using
+//     it. Dividing only makes sense if what arrived was colour times alpha.
+//
+// See docs/hypxrtake-host-capture.md, and note that the multiply happens in
+// linear light with the sRGB encode applied after it.
+constexpr wivrn::take_alpha composited_alpha = wivrn::take_alpha::premultiplied;
+
 uint32_t divide_and_round_up(uint32_t a, uint32_t b)
 {
 	return (a + (b - 1)) / b;
@@ -61,7 +82,7 @@ hypxr_take_capture::hypxr_take_capture(vk_bundle & bundle, std::shared_ptr<hypxr
 	if (extent.width == 0 or extent.height == 0)
 		throw std::runtime_error("take capture: the render extent is empty");
 
-	if (not take->claim_overlay(extent.width, extent.height))
+	if (not take->claim_overlay(extent.width, extent.height, composited_alpha))
 		throw std::runtime_error("take capture: the overlay source is already claimed");
 
 	capture_period_ns = int64_t(1'000'000'000) / std::max<uint32_t>(take->overlay_hz(), 1);

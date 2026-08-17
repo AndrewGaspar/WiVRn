@@ -777,6 +777,9 @@ bool compositor::take_record(int64_t t_host_ns,
 			take.reset();
 			take_frame_index = 0;
 			take_capture_refused = false;
+			take_alpha_warned = false;
+			take_swapchain_ids.clear();
+			take_next_swapchain_id = 1;
 		}
 		return false;
 	}
@@ -812,7 +815,38 @@ bool compositor::take_record(int64_t t_host_ns,
 	if (not take_capture or take_capture->closed())
 		return false;
 
+	// manifest.overlay.alpha says premultiplied, which is what the squash
+	// path always produces and what OpenXR means when an application says
+	// nothing. There is exactly one way for that to become a lie: the fast
+	// path forwards the application's image untouched, and WiVRn never reads
+	// the unpremultiplied bit there, so an application that sets it -- and
+	// asks for its alpha to be used at all -- streams straight alpha under a
+	// manifest that claims otherwise. It is a narrow case and arguably a
+	// WiVRn bug in its own right, but a bundle that quietly misdescribes its
+	// own pixels is worse than one that says it noticed.
+	if (not take_alpha_warned and
+	    layer_accum.layer_count == 1 and
+	    (layer_accum.layers[0].data.flags & XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT) and
+	    (layer_accum.layers[0].data.flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT)) [[unlikely]]
+	{
+		take_alpha_warned = true;
+		take->note("the application submitted a single projection layer with unpremultiplied alpha; "
+		           "the fast path forwards it unconverted, so overlay.alpha reads premultiplied but "
+		           "those frames are straight");
+		U_LOG_W("[take] unpremultiplied alpha on the fast path: overlay.alpha is not true for these frames");
+	}
+
 	return take_capture->record(vk.device, cmd, t_host_ns, src, src_rect, flip_y);
+}
+
+uint32_t compositor::take_swapchain_id(const void * swapchain)
+{
+	if (not swapchain)
+		return 0;
+	auto [it, inserted] = take_swapchain_ids.emplace(swapchain, take_next_swapchain_id);
+	if (inserted)
+		++take_next_swapchain_id;
+	return it->second;
 }
 
 void compositor::take_publish(bool captured,
@@ -846,6 +880,78 @@ void compositor::take_publish(bool captured,
 		        },
 		};
 	}
+	// The head the eyes and the quads hang off. Taken from the same call the
+	// squash path makes, at the same predicted display time, so head and eyes
+	// describe one instant rather than two.
+	{
+		xrt_space_relation head{};
+		std::array<xrt_fov, 2> fovs{};
+		std::array<xrt_pose, 2> poses{};
+		if (session.get_hmd().get_view_poses(nullptr,
+		                                     frame.rendering.predicted_display_time_ns,
+		                                     XRT_VIEW_TYPE_STEREO,
+		                                     poses.size(),
+		                                     &head,
+		                                     fovs.data(),
+		                                     poses.data()) == XRT_SUCCESS)
+		{
+			record.head = take_pose{
+			        .pos = {head.pose.position.x, head.pose.position.y, head.pose.position.z},
+			        .quat = {head.pose.orientation.x, head.pose.orientation.y, head.pose.orientation.z, head.pose.orientation.w},
+			};
+		}
+	}
+
+	// Grade B: what the frame was made of, not just what it came out looking
+	// like. Tiny next to the pixels, and the only thing that will let the
+	// offline compositor re-render these layers itself at any resolution
+	// instead of reprojecting the matte they were baked into. A quad pose
+	// that is not recorded on the frame it belonged to cannot be recovered
+	// from anything else in the bundle.
+	for (uint32_t i = 0; i < layer_accum.layer_count; ++i)
+	{
+		const auto & layer = layer_accum.layers[i];
+		if (layer.data.type != XRT_LAYER_QUAD)
+			continue;
+
+		const auto & q = layer.data.quad;
+		auto visibility = take_eye_visibility::none;
+		switch (q.visibility)
+		{
+			case XRT_LAYER_EYE_VISIBILITY_BOTH:
+				visibility = take_eye_visibility::both;
+				break;
+			case XRT_LAYER_EYE_VISIBILITY_LEFT_BIT:
+				visibility = take_eye_visibility::left;
+				break;
+			case XRT_LAYER_EYE_VISIBILITY_RIGHT_BIT:
+				visibility = take_eye_visibility::right;
+				break;
+			case XRT_LAYER_EYE_VISIBILITY_NONE:
+				break;
+		}
+
+		record.quads.push_back(take_quad{
+		        .index = i,
+		        // Nothing in an OpenXR composition layer names it, so
+		        // there is nothing truthful to put here yet.
+		        .name = std::nullopt,
+		        .pose = {
+		                .pos = {q.pose.position.x, q.pose.position.y, q.pose.position.z},
+		                .quat = {q.pose.orientation.x, q.pose.orientation.y, q.pose.orientation.z, q.pose.orientation.w},
+		        },
+		        .size = {q.size.x, q.size.y},
+		        .visibility = visibility,
+		        // Which way the pose is meant to be read: locked to the
+		        // head, or re-anchored to where the head actually is.
+		        .view_space = is_layer_view_space(&layer.data),
+		        .swapchain = take_swapchain_id(comp_layer_get_swapchain(&layer, 0)),
+		        .image = q.sub.image_index,
+		        .array_layer = q.sub.array_index,
+		        .rect = {q.sub.rect.offset.w, q.sub.rect.offset.h, q.sub.rect.extent.w, q.sub.rect.extent.h},
+		});
+	}
+
 	if (const auto correction = session.stage_correction_snapshot())
 	{
 		record.stage_correction = take_pose{

@@ -135,7 +135,7 @@ public:
 	// The overlay source is created once per take. A session that dies and
 	// comes back does not reopen it: the files are already written and a
 	// second pass would either truncate them or interleave two timelines.
-	bool claim_overlay(uint32_t width, uint32_t height);
+	bool claim_overlay(uint32_t width, uint32_t height, take_alpha alpha);
 
 	// The overlay's own thread closes its encoders when it sees this, which
 	// is what lets a take stop even when the frame loop has stopped running.

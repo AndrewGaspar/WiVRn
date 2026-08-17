@@ -230,7 +230,7 @@ take_report hypxr_take::status()
 	return take->report_locked();
 }
 
-bool hypxr_take::claim_overlay(uint32_t width, uint32_t height)
+bool hypxr_take::claim_overlay(uint32_t width, uint32_t height, take_alpha alpha)
 {
 	std::lock_guard lock(mutex);
 	if (state != take_state::recording or overlay_claimed)
@@ -241,6 +241,7 @@ bool hypxr_take::claim_overlay(uint32_t width, uint32_t height)
 	manifest.source_overlay = true;
 	manifest.overlay_width = width;
 	manifest.overlay_height = height;
+	manifest.overlay_alpha = alpha;
 	return true;
 }
 
