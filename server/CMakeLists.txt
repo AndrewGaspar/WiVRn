@@ -342,6 +342,7 @@ if (WIVRN_BUILD_TEST)
 	# than by running a headset.
 	add_executable(take-bundle
 		${CMAKE_CURRENT_SOURCE_DIR}/../common/hypxr_take_bundle.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/../common/hypxr_recording_name.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/../common/test_take_bundle.cpp
 	)
 	target_compile_features(take-bundle PRIVATE cxx_std_20)

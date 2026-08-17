@@ -223,8 +223,10 @@ struct take_manifest
 
 	bool source_overlay = false;
 	bool source_app_audio = false;
-	// Phase 2 sources. Present and false so a reader written against the
-	// full bundle does not have to special-case a Phase 1 take.
+	// The device-side sources. Always written false by the process that
+	// records the host half: it has no way of knowing whether the headset's
+	// files ever reached the bundle. They are flipped afterwards, by
+	// take_manifest_joined() below, and only once the files are in place.
 	static constexpr bool source_cameras = false;
 	static constexpr bool source_mic = false;
 
@@ -243,6 +245,108 @@ struct take_manifest
 std::optional<std::string> take_manifest_refusal(const take_manifest &);
 
 std::string to_json(const take_manifest &);
+
+// ------------------------------------------------------------ the join ------
+//
+// A full-fidelity take has two halves recorded by two machines: the host's
+// overlay, audio and telemetry, and the headset's passthrough cameras and raw
+// microphone. One bundle holds both, which means something has to remember
+// which device-side take belongs to which bundle, and something has to decide
+// what the manifest may claim once the device files have been transferred into
+// it. Both are pure decisions, so both are here rather than in the CLI that
+// performs the transfer.
+
+// The file that remembers the association, written into the bundle the moment
+// the device half is asked for -- before a single byte can have been
+// transferred, and whether or not the headset agreed to record anything. A
+// bundle that knows which take it is waiting for can be finished later; one
+// that does not is a directory of files nobody can pair up again.
+inline constexpr std::string_view take_device_association_filename = ".device-take.json";
+
+struct take_device_association
+{
+	// The id the headset chose, or empty when the device half never
+	// started. It is not the host take's id: the two are chosen on two
+	// machines from two clocks, and pretending otherwise would silently
+	// pair a bundle with the wrong take.
+	std::string device_take_id;
+
+	// What was asked for, which is not what was granted.
+	bool cameras = false;
+	bool mic = false;
+	uint32_t camera_width = 0;
+	uint32_t camera_height = 0;
+
+	// The headset's own word: its recorder state ("requesting_consent",
+	// "starting", ...), or "refused" when the request never became a take.
+	std::string state;
+	std::string detail;
+
+	// The files are in the bundle and the manifest says so. Written last, so
+	// a marker that says false is only ever pessimistic.
+	bool joined = false;
+};
+
+std::string to_json(const take_device_association &);
+
+// Nothing, when the text is not an association file this build wrote. A marker
+// that cannot be read is not guessed at: the bundle is then simply one whose
+// device half has to be joined by hand.
+std::optional<take_device_association> parse_take_device_association(std::string_view);
+
+// The five names a device-side take can have produced, given its id. Derived in
+// one place because two separate things have to agree about them: the headset's
+// transfer whitelist, which matches by name, and the offline compositor, which
+// discovers by suffix.
+struct take_device_files
+{
+	std::string cameras_record; // <id>-cameras.jsonl
+	std::string camera_left;    // cameras/<id>-camL.mp4
+	std::string camera_right;   // cameras/<id>-camR.mp4
+	std::string mic_audio;      // <id>-mic.wav
+	std::string mic_sidecar;    // <id>-mic.json
+};
+
+// Nothing when the id is not one a device take could have produced. Unlike a
+// host take_id, a device take id may carry a de-duplication counter, so this is
+// deliberately not is_valid_take_id().
+std::optional<take_device_files> take_device_file_names(std::string_view device_take_id);
+
+// What one join achieved. Built from what actually landed in the bundle, never
+// from what was asked for.
+struct take_join_result
+{
+	std::string device_take_id;
+	bool cameras = false;
+	bool mic = false;
+	// Bundle-relative names, in the order they were joined.
+	std::vector<std::string> joined;
+	// What could not be joined, and why, already phrased for the manifest.
+	std::vector<std::string> notes;
+};
+
+// Which device sources a set of joined names actually backs. The manifest's
+// sources are a claim about files that are in the bundle, so this reads the
+// names that landed and nothing else:
+//
+//   cameras -- the camera record and at least one camera video. Videos without
+//              the record have no timeline and are not a source.
+//   mic     -- the microphone track. Its sidecar is metadata, not the source.
+void take_join_sources(take_join_result &);
+
+// The notes a join adds to the manifest: what was joined, or why nothing was.
+std::vector<std::string> take_join_notes(const take_join_result &);
+
+// The manifest a bundle should carry once its device half has been joined into
+// it, or nothing when the text is not a manifest of the shape this build
+// writes. A manifest that cannot be read must not be rewritten -- leaving a
+// readable host-only bundle alone is always better than replacing it with
+// something no reader was written against.
+//
+// Only ever call this after the files are in the bundle. The manifest is the
+// bundle's own statement about itself, and this is the moment it starts
+// claiming the device sources.
+std::optional<std::string> take_manifest_joined(std::string_view manifest_json, const take_join_result &);
 
 // ---------------------------------------------------------------- ffmpeg ----
 

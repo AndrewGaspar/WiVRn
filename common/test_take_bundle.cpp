@@ -285,6 +285,198 @@ int main()
 		}
 	}
 
+	// ------------------------------------------------------------- join ---
+	{
+		// --- the association marker, written before anything is transferred
+		take_device_association a;
+		a.device_take_id = "hypxrtake-20260817-101200-431";
+		a.cameras = true;
+		a.mic = true;
+		a.camera_width = 1280;
+		a.camera_height = 960;
+		a.state = "requesting_consent";
+		a.detail = "waiting for the wearer";
+
+		const auto aj = to_json(a);
+		assert(contains(aj, "\"device_take_id\": \"hypxrtake-20260817-101200-431\""));
+		assert(contains(aj, "\"requested\": {\"cameras\": true, \"mic\": true, \"camera_width\": 1280, \"camera_height\": 960}"));
+		assert(contains(aj, "\"joined\": false"));
+
+		const auto back = parse_take_device_association(aj);
+		assert(back);
+		assert(back->device_take_id == a.device_take_id);
+		assert(back->cameras and back->mic);
+		assert(back->camera_width == 1280 and back->camera_height == 960);
+		assert(back->state == "requesting_consent");
+		assert(back->detail == "waiting for the wearer");
+		assert(not back->joined);
+
+		// A refusal is an association too: the bundle still has to be able
+		// to say that a device half was asked for and did not happen
+		take_device_association refused;
+		refused.cameras = true;
+		refused.state = "refused";
+		refused.detail = R"(call to RecorderDeviceTake failed: "no headset")" "\n";
+		const auto rj = to_json(refused);
+		const auto refused_back = parse_take_device_association(rj);
+		assert(refused_back);
+		assert(refused_back->device_take_id.empty());
+		assert(refused_back->cameras and not refused_back->mic);
+		assert(refused_back->state == "refused");
+		// Quotes, backslashes and control characters survive the round trip
+		assert(refused_back->detail == refused.detail);
+
+		a.joined = true;
+		assert(parse_take_device_association(to_json(a))->joined);
+
+		// Nothing that is not one of these files is guessed at
+		assert(not parse_take_device_association(""));
+		assert(not parse_take_device_association("not json at all"));
+		assert(not parse_take_device_association("{}"));
+		assert(not parse_take_device_association(R"({"device_take_id": "x"})")); // no requested block
+		assert(not parse_take_device_association(R"({"requested": {"cameras": true}})"));
+
+		// --- the names, which two other things have to agree about
+		const auto files = take_device_file_names("hypxrtake-20260817-101200-431");
+		assert(files);
+		assert(files->cameras_record == "hypxrtake-20260817-101200-431-cameras.jsonl");
+		assert(files->camera_left == "cameras/hypxrtake-20260817-101200-431-camL.mp4");
+		assert(files->camera_right == "cameras/hypxrtake-20260817-101200-431-camR.mp4");
+		assert(files->mic_audio == "hypxrtake-20260817-101200-431-mic.wav");
+		assert(files->mic_sidecar == "hypxrtake-20260817-101200-431-mic.json");
+
+		// A device take id may carry the de-duplication counter a host take
+		// id may not, and both have to produce names the headset will serve
+		assert(take_device_file_names("hypxrtake-20260817-101200-431-2"));
+		assert(not take_device_file_names(""));
+		assert(not take_device_file_names("hypxr-20260817-101200-431"));
+		assert(not take_device_file_names("../etc/passwd"));
+		assert(not take_device_file_names("hypxrtake-20260817-101200-431/.."));
+
+		// --- what the manifest may claim, decided from what landed
+		{
+			take_join_result r;
+			r.device_take_id = "hypxrtake-20260817-101200-431";
+			take_join_sources(r);
+			assert(not r.cameras and not r.mic);
+
+			// Videos with no record have no timeline to be placed on
+			r.joined = {files->camera_left, files->camera_right};
+			take_join_sources(r);
+			assert(not r.cameras);
+
+			// The record and one eye is a camera source; two is still one
+			r.joined = {files->cameras_record, files->camera_left};
+			take_join_sources(r);
+			assert(r.cameras and not r.mic);
+
+			// The sidecar is metadata about the track, not the track
+			r.joined = {files->mic_sidecar};
+			take_join_sources(r);
+			assert(not r.mic);
+			r.joined = {files->mic_audio};
+			take_join_sources(r);
+			assert(r.mic and not r.cameras);
+
+			// A name from some other take is not this take's source
+			r.joined = {"hypxrtake-20260817-101200-999-cameras.jsonl",
+			            "cameras/hypxrtake-20260817-101200-999-camL.mp4"};
+			take_join_sources(r);
+			assert(not r.cameras);
+		}
+
+		// --- the notes, which are the durable record of a degraded take
+		{
+			take_join_result r;
+			r.notes = {"the wearer never granted camera access"};
+			auto notes = take_join_notes(r);
+			assert(notes.size() == 2);
+			assert(notes[0] == "no device-side take was joined into this bundle");
+			assert(notes[1] == "the wearer never granted camera access");
+
+			r.device_take_id = "hypxrtake-20260817-101200-431";
+			notes = take_join_notes(r);
+			assert(contains(notes[0], "belongs to this bundle but none of its files were joined"));
+
+			r.joined = {files->cameras_record, files->camera_left};
+			notes = take_join_notes(r);
+			assert(notes[0] == "joined device take hypxrtake-20260817-101200-431: "
+			                   "hypxrtake-20260817-101200-431-cameras.jsonl, "
+			                   "cameras/hypxrtake-20260817-101200-431-camL.mp4");
+		}
+
+		// --- the rewrite, which is the last thing a join does
+		{
+			const auto host_only = to_json(complete_manifest());
+			assert(contains(host_only, "\"cameras\": false, \"mic\": false"));
+
+			take_join_result r;
+			r.device_take_id = "hypxrtake-20260817-101200-431";
+			r.joined = {files->cameras_record, files->camera_left, files->camera_right, files->mic_audio};
+			take_join_sources(r);
+			assert(r.cameras and r.mic);
+
+			const auto joined = take_manifest_joined(host_only, r);
+			assert(joined);
+			assert(contains(*joined, "\"cameras\": true, \"mic\": true"));
+			// Only the device half moves: the host half's claims are not
+			// this function's to restate
+			assert(contains(*joined, "\"overlay\": true, \"app_audio\": true"));
+			assert(contains(*joined, "\"take_id\": \"hypxrtake-20260817-101112-007\""));
+			assert(contains(*joined, "\"target_hz\": 45"));
+			assert(contains(*joined, "\"joined device take hypxrtake-20260817-101200-431: "));
+			// The device take id is in the manifest, not only in a marker
+			// file the bundle can lose
+			assert(contains(*joined, "hypxrtake-20260817-101200-431-mic.wav"));
+
+			// A join that transferred nothing is still recorded, and still
+			// leaves a valid host-only bundle
+			take_join_result nothing;
+			nothing.device_take_id = "hypxrtake-20260817-101200-431";
+			nothing.notes = {"the transfer was interrupted"};
+			const auto unjoined = take_manifest_joined(host_only, nothing);
+			assert(unjoined);
+			assert(contains(*unjoined, "\"cameras\": false, \"mic\": false"));
+			assert(contains(*unjoined, "the transfer was interrupted"));
+
+			// Notes already in the manifest are kept, and the join's are
+			// added after them
+			auto noted = complete_manifest();
+			noted.notes = {"the session went away"};
+			const auto noted_json = to_json(noted);
+			const auto noted_joined = take_manifest_joined(noted_json, r);
+			assert(noted_joined);
+			assert(noted_joined->find("the session went away") < noted_joined->find("joined device take"));
+			assert(contains(*noted_joined, R"("the session went away","joined device take)"));
+
+			// A note that quotes a path still leaves the manifest parseable
+			auto quoted = complete_manifest();
+			quoted.notes = {R"(a note with a "]" in it)"};
+			take_join_result r2 = r;
+			r2.notes = {R"(and a "]" from the join)"};
+			const auto quoted_joined = take_manifest_joined(to_json(quoted), r2);
+			assert(quoted_joined);
+			assert(contains(*quoted_joined, R"(a note with a \"]\" in it)"));
+			assert(contains(*quoted_joined, R"(and a \"]\" from the join)"));
+			assert(contains(*quoted_joined, "\"cameras\": true"));
+
+			// Rewriting twice is what a repeated join does, and it may not
+			// undo the first one
+			const auto twice = take_manifest_joined(*joined, nothing);
+			assert(twice);
+			assert(contains(*twice, "\"cameras\": true, \"mic\": true"));
+
+			// A manifest this build did not write is left alone rather than
+			// half-understood
+			assert(not take_manifest_joined("", r));
+			assert(not take_manifest_joined("[]", r));
+			assert(not take_manifest_joined(R"({"sources": {"cameras": false}})", r)); // no mic, no notes
+			assert(not take_manifest_joined(R"({"sources": {"cameras": 0, "mic": 0}, "notes": []})", r));
+			assert(not take_manifest_joined(R"({"notes": []})", r));
+			assert(not take_manifest_joined(R"({"sources": {"cameras": false, "mic": false}, "notes": {}})", r));
+		}
+	}
+
 	// ----------------------------------------------------------- ffmpeg ---
 	{
 		assert(is_known_overlay_encoder("ffv1"));
