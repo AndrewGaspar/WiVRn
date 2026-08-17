@@ -531,7 +531,9 @@ this".
 | `hypxrtake-<id>-mic.wav` | raw microphone PCM, 16-bit interleaved |
 | `hypxrtake-<id>-mic.json` | its sidecar |
 
-`<id>` is `YYYYMMDD-HHMMSS-mmm[-N]`, shared by every file of the take, and the
+`<id>` is `YYYYMMDD-HHMMSS-mmm[-N]`, shared by every file of the take. (`start`
+and `status` print the whole stem, `hypxrtake-<id>`, which is what to paste into
+a `pull`.) The
 transfer whitelist in `common/hypxr_recording_name.h` was extended to exactly
 these names — `cameras/` is a fixed literal prefix accepted on the two camera
 videos and nowhere else, so it grants no path traversal that was not there
@@ -965,4 +967,65 @@ What host-side work does and does not establish here:
 
 The protocol version hash changed again (`0x593b34ecc1a02b60` to
 `0x3b611d6105609e5c`), so this APK and this host server must be installed as a
+pair, and neither speaks to the currently deployed counterpart.
+
+## Device-side take status (2026-08-17)
+
+The take is newer than everything above and is **not deployed**. It has never
+spoken to a headset, and no passthrough camera has ever been opened by this
+code.
+
+What host-side and JVM work does establish:
+
+- the packets round-trip, including the take's clock anchor, and the take verbs
+  were appended so every command the deployed pair already speaks keeps its
+  number;
+- the transfer whitelist accepts exactly the five take names and still refuses
+  everything it refused before, including a `cameras/` that is a symbolic link,
+  a `cameras/` with a second component, and a camera video named without the
+  prefix;
+- all five files of a take pull back to back — the case that exposed the
+  retire-before-send race;
+- the clamps, the camera-side choice and its fallbacks, the size choice, the
+  permission policy, the JSONL header and frame lines, the take's file naming
+  and the WAV header are covered by tests, and the recorder assertions actually
+  run now;
+- the server, `wivrnctl` and the recorder-enabled APK build, and the new
+  options parse.
+
+What only a headset can settle — in the order it would hurt to learn late:
+
+1. **Whether a `MediaCodec` input surface is an acceptable Camera2 output on
+   Horizon OS.** Undocumented. If it is not, a take records its header, its
+   timing and its microphone but no video, and the remedy is an `ImageReader`
+   path. Checklist row 5 and the camera notes.
+2. **`SENSOR_INFO_TIMESTAMP_SOURCE` and `LENS_POSE_REFERENCE`.** These two
+   values are the whole clock-and-pose contract for offline composition and
+   nobody has published either for a Quest. Rows 9 and 10; write them down.
+3. **Whether the vendor position metadata reads back**, and if not, whether the
+   lens-pose fallback puts L and R on the right sides. Row 8's notes say which
+   path was taken.
+4. **The judder and thermal budget** of two camera encodes on an XR2 that is
+   also decoding and compositing the WiVRn stream. Rows 13 and 14. This is the
+   one that decides whether a take is a filming tier or a clip tier.
+5. **Whether `LENS_DISTORTION` is populated at all.** Row 8.
+6. **Doff, system dialogs and passthrough being turned off** during a take.
+   Row 15.
+
+Known limits that are not questions:
+
+- `--mic` records only what WiVRn is already capturing. A session with the
+  microphone disabled produces an empty WAV and a sidecar saying so. Closing
+  that gap means an independent `AudioRecord`, deliberately not written.
+- The microphone track is WAV, not FLAC.
+- Video is H.264 at 10 Mbit/s per camera by default. HEVC would halve it; AVC
+  is what every Quest encoder is known to accept.
+- The host half of the full-fidelity bundle — the composited-with-alpha overlay
+  tap, the application audio, the pose telemetry, `stage_correction` — is not
+  here. A take is the device half of
+  `docs/openxr/research/27-full-fidelity-capture.md` and composes with it, not
+  instead of it.
+
+The protocol version hash changed again (`0x3b611d6105609e5c` to
+`0x31fb598ecb986230`), so this APK and this host server must be installed as a
 pair, and neither speaks to the currently deployed counterpart.
