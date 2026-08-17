@@ -254,6 +254,10 @@ struct pending_recorder_pull
 std::unordered_map<uint64_t, pending_recorder_request> pending_recorder_requests;
 std::unordered_map<uint64_t, pending_recorder_request> pending_recorder_lists;
 std::unordered_map<uint64_t, pending_recorder_pull> pending_recorder_pulls;
+// A take command answers as soon as the driver has run it -- there is no
+// headset in the loop -- so it reuses the same correlated shape as the recorder
+// commands without the recorder's long timeouts.
+std::unordered_map<uint64_t, pending_recorder_request> pending_take_requests;
 uint64_t next_recorder_request_id = 1;
 constexpr size_t max_pending_recorder_requests = 16;
 constexpr guint recorder_request_timeout_ms = 5000;
@@ -745,6 +749,39 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   }
 			                   g_object_unref(invocation);
 		                   },
+		                   [&](const from_monado::take_status & status) {
+			                   auto it = pending_take_requests.find(status.request_id);
+			                   if (it == pending_take_requests.end())
+			                   {
+				                   std::cerr << "Ignoring take response for unknown request " << status.request_id << std::endl;
+				                   return;
+			                   }
+
+			                   auto invocation = it->second.invocation;
+			                   g_source_remove(it->second.timeout_source);
+			                   pending_take_requests.erase(it);
+
+			                   if (status.state == wivrn::take_state::failed)
+			                   {
+				                   g_dbus_method_invocation_return_dbus_error(
+				                           invocation,
+				                           "io.github.wivrn.Server.TakeFailed",
+				                           status.detail.empty() ? "the take failed" : status.detail.c_str());
+			                   }
+			                   else
+			                   {
+				                   const auto state = magic_enum::enum_name(status.state);
+				                   g_dbus_method_invocation_return_value(
+				                           invocation,
+				                           g_variant_new("(ssstt)",
+				                                         std::string(state).c_str(),
+				                                         status.detail.c_str(),
+				                                         status.bundle_path.c_str(),
+				                                         guint64(status.frames),
+				                                         guint64(status.frames_dropped)));
+			                   }
+			                   g_object_unref(invocation);
+		                   },
 		                   [&](const from_monado::recorder_pull_progress & progress) {
 			                   // Every report of progress buys the transfer another stall timeout
 			                   auto it = pending_recorder_pulls.find(progress.request_id);
@@ -933,6 +970,17 @@ void fail_pending_recorder_requests(const char * error_name, const char * messag
 		g_object_unref(pending.invocation);
 	}
 	pending_recorder_pulls.clear();
+
+	// A take that was running when the driver died has already lost the
+	// process that would have finished its bundle. Say so to whoever asked
+	// rather than leave the call hanging.
+	for (auto & [request_id, pending]: pending_take_requests)
+	{
+		g_source_remove(pending.timeout_source);
+		g_dbus_method_invocation_return_dbus_error(pending.invocation, error_name, message);
+		g_object_unref(pending.invocation);
+	}
+	pending_take_requests.clear();
 }
 
 // Completes the invocation with an error and returns false when the recorder
@@ -971,7 +1019,8 @@ uint64_t allocate_recorder_request_id()
 	} while (request_id == 0 or
 	         pending_recorder_requests.contains(request_id) or
 	         pending_recorder_lists.contains(request_id) or
-	         pending_recorder_pulls.contains(request_id));
+	         pending_recorder_pulls.contains(request_id) or
+	         pending_take_requests.contains(request_id));
 
 	return request_id;
 }
@@ -1135,6 +1184,128 @@ guint arm_recorder_pull_timeout(uint64_t request_id)
 	        },
 	        new uint64_t(request_id),
 	        [](gpointer data) { delete static_cast<uint64_t *>(data); });
+}
+
+gboolean on_handle_take_command(WivrnServer * skeleton,
+                                GDBusMethodInvocation * invocation,
+                                const gchar * command,
+                                const gchar * output_directory,
+                                guint overlay_hz,
+                                const gchar * encoder,
+                                gpointer user_data)
+{
+	auto command_kind = magic_enum::enum_cast<wivrn::take_command_kind>(command);
+	if (not command_kind)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidTakeCommand", "take command must be start, stop, or status");
+		return G_SOURCE_CONTINUE;
+	}
+
+	// A take records the compositor's eye buffers and the application audio,
+	// both of which only exist while a headset is streaming. Stopping one, or
+	// asking what it did, deliberately does not need a headset: that is the
+	// case where a session died mid-take and the bundle still has to be
+	// finished and reported.
+	if (*command_kind == wivrn::take_command_kind::start and not headset_is_connected)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.TakeUnavailable", "no headset is connected, so there is nothing to record");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (not wivrn_ipc_socket_main_loop)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.TakeUnavailable", "the WiVRn session process is not running");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (pending_take_requests.size() >= max_pending_recorder_requests)
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.TakeBusy", "too many take commands are awaiting responses");
+		return G_SOURCE_CONTINUE;
+	}
+
+	// Path policy belongs here, not in the driver: the same rule the recorder
+	// pull uses, so takes and pulls land in the same place by default.
+	std::filesystem::path directory = output_directory and *output_directory
+	                                          ? std::filesystem::path(output_directory)
+	                                          : std::filesystem::path(g_get_home_dir()) / "Videos";
+	if (not directory.is_absolute())
+	{
+		g_dbus_method_invocation_return_dbus_error(
+		        invocation, "io.github.wivrn.Server.InvalidTakeOutput", "output directory must be an absolute path");
+		return G_SOURCE_CONTINUE;
+	}
+
+	if (*command_kind == wivrn::take_command_kind::start)
+	{
+		std::error_code error;
+		std::filesystem::create_directories(directory, error);
+		if (not std::filesystem::is_directory(directory))
+		{
+			g_dbus_method_invocation_return_dbus_error(
+			        invocation,
+			        "io.github.wivrn.Server.InvalidTakeOutput",
+			        ("cannot create " + directory.string() + ": " + error.message()).c_str());
+			return G_SOURCE_CONTINUE;
+		}
+	}
+
+	char protocol_string[19];
+	sprintf(protocol_string, "0x%016" PRIx64, wivrn::protocol_version);
+
+	const uint64_t request_id = allocate_recorder_request_id();
+	auto timeout_source = g_timeout_add_full(
+	        G_PRIORITY_DEFAULT,
+	        recorder_request_timeout_ms,
+	        [](gpointer data) {
+		        const auto request_id = *static_cast<uint64_t *>(data);
+		        auto it = pending_take_requests.find(request_id);
+		        if (it == pending_take_requests.end())
+			        return G_SOURCE_REMOVE;
+
+		        auto invocation = it->second.invocation;
+		        pending_take_requests.erase(it);
+		        g_dbus_method_invocation_return_dbus_error(
+		                invocation, "io.github.wivrn.Server.TakeTimeout", "the session process did not answer the take command in time");
+		        g_object_unref(invocation);
+		        return G_SOURCE_REMOVE;
+	        },
+	        new uint64_t(request_id),
+	        [](gpointer data) { delete static_cast<uint64_t *>(data); });
+
+	pending_take_requests.emplace(
+	        request_id,
+	        pending_recorder_request{
+	                .invocation = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation)),
+	                .timeout_source = timeout_source,
+	        });
+
+	try
+	{
+		wivrn_ipc_socket_main_loop->send(to_monado::take_control{
+		        .request_id = request_id,
+		        .command = *command_kind,
+		        .output_directory = directory.string(),
+		        .overlay_hz = overlay_hz,
+		        .encoder = encoder ? encoder : "",
+		        .git_desc = wivrn::git_version,
+		        .tree_commit = wivrn::git_commit,
+		        .protocol_version_hex = protocol_string,
+		});
+	}
+	catch (const std::exception & e)
+	{
+		auto it = pending_take_requests.find(request_id);
+		g_source_remove(it->second.timeout_source);
+		pending_take_requests.erase(it);
+		g_dbus_method_invocation_return_dbus_error(invocation, "io.github.wivrn.Server.TakeUnavailable", e.what());
+		g_object_unref(invocation);
+	}
+	return G_SOURCE_CONTINUE;
 }
 
 gboolean on_handle_recorder_pull(WivrnServer * skeleton,
@@ -1463,6 +1634,7 @@ void on_name_acquired(GDBusConnection * connection, const gchar * name, gpointer
 	g_signal_connect(dbus_server, "handle-recorder-command", G_CALLBACK(on_handle_recorder_command), NULL);
 	g_signal_connect(dbus_server, "handle-recorder-list", G_CALLBACK(on_handle_recorder_list), NULL);
 	g_signal_connect(dbus_server, "handle-recorder-pull", G_CALLBACK(on_handle_recorder_pull), NULL);
+	g_signal_connect(dbus_server, "handle-take-command", G_CALLBACK(on_handle_take_command), NULL);
 
 	g_signal_connect(dbus_server,
 	                 "handle-revoke-key",

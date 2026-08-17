@@ -55,6 +55,29 @@
 			<arg type="t" name="Size" direction="out"/>
 			<arg type="s" name="Sha256" direction="out"/>
 		</method>
+
+		<!-- Start, stop or interrogate a .hypxrtake: the host's own
+		     full-fidelity recording of what it composites and what it plays,
+		     written for an offline compositor to assemble later. Entirely host
+		     side - the headset is never told about it.
+
+		     Command is start, stop or status. OutputDirectory defaults to
+		     ~/Videos; OverlayHz of 0 and an empty Encoder take the defaults.
+		     start needs a connected headset; stop and status deliberately do
+		     not, so a take whose session died can still be finished and
+		     reported. Stopping is asynchronous: poll status until State leaves
+		     "stopping", after which Path holds a bundle with a manifest in it. -->
+		<method name="TakeCommand">
+			<arg type="s" name="Command" direction="in"/>
+			<arg type="s" name="OutputDirectory" direction="in"/>
+			<arg type="u" name="OverlayHz" direction="in"/>
+			<arg type="s" name="Encoder" direction="in"/>
+			<arg type="s" name="State" direction="out"/>
+			<arg type="s" name="Detail" direction="out"/>
+			<arg type="s" name="Path" direction="out"/>
+			<arg type="t" name="Frames" direction="out"/>
+			<arg type="t" name="FramesDropped" direction="out"/>
+		</method>
 		<method name="RevokeKey">
 			<arg type="s" name="PublicKey"/>
 		</method>

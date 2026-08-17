@@ -422,6 +422,69 @@ void recorder(const char * command)
 		std::cout << "output: " << response.output << std::endl;
 }
 
+struct take_response
+{
+	std::string state;
+	std::string detail;
+	std::string path;
+	uint64_t frames = 0;
+	uint64_t frames_dropped = 0;
+};
+
+take_response take_command(const sd_bus_ptr & bus,
+                           const char * command,
+                           const std::string & output,
+                           uint32_t overlay_hz,
+                           const std::string & encoder)
+{
+	auto response = call_method(bus, "TakeCommand", "ssus", command, output.c_str(), overlay_hz, encoder.c_str());
+
+	const char * state;
+	const char * detail;
+	const char * path;
+	uint64_t frames;
+	uint64_t frames_dropped;
+	int ret = sd_bus_message_read(response.get(), "ssstt", &state, &detail, &path, &frames, &frames_dropped);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), "failed to read take response");
+
+	return {state, detail, path, frames, frames_dropped};
+}
+
+void take(const char * command, const std::string & output, uint32_t overlay_hz, const std::string & encoder)
+{
+	auto bus = get_user_bus();
+	auto response = take_command(bus, command, output, overlay_hz, encoder);
+
+	// Stopping is asynchronous: the encoders are still muxing and the manifest,
+	// which is what makes the bundle complete, has not been written yet. Wait
+	// for the take to settle so the path reported here is a finished bundle.
+	if (std::string_view(command) == "stop")
+	{
+		using namespace std::chrono_literals;
+		constexpr auto poll_interval = 200ms;
+		constexpr int poll_attempts = 150; // 30 s: an eye encoder's queue can be that deep
+
+		for (int i = 0; i < poll_attempts and response.state == "stopping"; ++i)
+		{
+			std::this_thread::sleep_for(poll_interval);
+			response = take_command(bus, "status", "", 0, "");
+		}
+
+		if (response.state == "stopping")
+			std::cerr << "the take is still finalizing; run 'wivrnctl take status' for the final bundle" << std::endl;
+	}
+
+	std::cout << response.state << std::endl;
+	if (not response.detail.empty())
+		std::cout << response.detail << std::endl;
+	if (not response.path.empty())
+		std::cout << "bundle: " << response.path << std::endl;
+	if (std::string_view(command) != "start" and response.frames)
+		std::cout << response.frames << " composited frames, "
+		          << response.frames_dropped << " without video" << std::endl;
+}
+
 struct recording
 {
 	std::string name;
@@ -667,6 +730,21 @@ int main(int argc, char ** argv)
 	        ->excludes(pull_command->get_option("[RECORDING]"));
 	pull_command->add_option("--out,-o", pull_output, "Directory to write to (default: ~/Videos)");
 	pull_command->add_flag("--while-streaming", pull_while_streaming, "Transfer during an active session, throttled to leave airtime for video");
+
+	std::string take_output;
+	uint32_t take_overlay_hz = 0;
+	std::string take_encoder;
+	auto take_command = app.add_subcommand("take", "Record a .hypxrtake bundle on this host");
+	take_command->require_subcommand(1);
+	auto take_start = take_command->add_subcommand("start", "Start recording overlay, audio and telemetry")
+	                          ->callback([&]() { take("start", take_output, take_overlay_hz, take_encoder); });
+	take_start->add_option("--out,-o", take_output, "Directory to write the bundle in (default: ~/Videos)");
+	take_start->add_option("--overlay-hz", take_overlay_hz, "Overlay capture rate (default: 45)");
+	take_start->add_option("--encoder", take_encoder, "Overlay encoder: ffv1 (default), png or utvideo");
+	take_command->add_subcommand("stop", "Stop the take and finish its bundle")
+	        ->callback([&]() { take("stop", "", 0, ""); });
+	take_command->add_subcommand("status", "Show what the current or last take did")
+	        ->callback([&]() { take("status", "", 0, ""); });
 
 	std::string tab_name;
 	app.add_subcommand("tab", "Show or set current tab on headset")
