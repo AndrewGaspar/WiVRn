@@ -449,6 +449,90 @@ void recorder(const char * command, const recorder_capture_options & capture = {
 		std::cout << "output: " << response.output << std::endl;
 }
 
+// What the caller asked a device-side take to record. Zero size is "the
+// headset's own default"; the headset picks the closest size the OS offers that
+// does not exceed the request and writes both numbers into the take's JSONL
+// header, so a successful call is not evidence that a size was granted.
+struct device_take_options
+{
+	bool cameras = false;
+	bool mic = false;
+	uint32_t camera_width = 0;
+	uint32_t camera_height = 0;
+	std::string camera_size;
+
+	bool empty() const
+	{
+		return not cameras and not mic and camera_width == 0 and camera_height == 0;
+	}
+};
+
+// "1280x960", and nothing else: a size the headset cannot read is better
+// refused here than silently turned into a default.
+void parse_camera_size(device_take_options & options)
+{
+	if (options.camera_size.empty())
+		return;
+
+	const auto separator = options.camera_size.find('x');
+	if (separator == std::string::npos or separator == 0 or separator + 1 >= options.camera_size.size())
+		throw std::runtime_error("--camera-size must look like 1280x960");
+
+	auto number = [&](const std::string & text) {
+		if (text.find_first_not_of("0123456789") != std::string::npos)
+			throw std::runtime_error("--camera-size must look like 1280x960");
+		try
+		{
+			unsigned long value = std::stoul(text);
+			if (value == 0 or value > 0xffffffff)
+				throw std::out_of_range("size");
+			return uint32_t(value);
+		}
+		catch (const std::exception &)
+		{
+			throw std::runtime_error("--camera-size is out of range");
+		}
+	};
+
+	options.camera_width = number(options.camera_size.substr(0, separator));
+	options.camera_height = number(options.camera_size.substr(separator + 1));
+}
+
+void device_take(const char * command, device_take_options options = {})
+{
+	parse_camera_size(options);
+
+	auto bus = get_user_bus();
+	auto response = call_method(bus, "RecorderDeviceTake", "sbbuu", command,
+	                            int(options.cameras), int(options.mic),
+	                            options.camera_width, options.camera_height);
+
+	const char * state;
+	const char * detail;
+	const char * output;
+	int ret = sd_bus_message_read(response.get(), "sss", &state, &detail, &output);
+	if (ret < 0)
+		throw std::system_error(-ret, std::system_category(), "failed to read take response");
+
+	if (not options.empty())
+	{
+		std::cout << "requested take:";
+		if (options.cameras)
+			std::cout << " cameras";
+		if (options.mic)
+			std::cout << " mic";
+		if (options.camera_width)
+			std::cout << " " << options.camera_width << "x" << options.camera_height;
+		std::cout << " (the headset grants what it can; the take's -cameras.jsonl header has the effective values)" << std::endl;
+	}
+
+	std::cout << state << std::endl;
+	if (*detail)
+		std::cout << detail << std::endl;
+	if (*output)
+		std::cout << "take: " << output << std::endl;
+}
+
 struct recording
 {
 	std::string name;
@@ -533,10 +617,17 @@ void recorder_list()
 	print_table({"Recording", "Size", "Modified", "State"}, rows);
 }
 
+// True for the files a device-side take produces. They are named and pulled
+// individually, and none of them has a per-file sidecar.
+bool is_take_file(const std::string & name)
+{
+	return name.starts_with("hypxrtake-") or name.starts_with("cameras/");
+}
+
 // The sidecar the recorder writes next to a finished capture
 std::string sidecar_of(const std::string & name)
 {
-	if (not name.ends_with(".mp4"))
+	if (not name.ends_with(".mp4") or is_take_file(name))
 		return {};
 	return name.substr(0, name.size() - 4) + ".json";
 }
@@ -586,6 +677,10 @@ void recorder_pull(std::string name, bool latest, std::string directory, bool wh
 		for (const auto & value: recordings)
 		{
 			if (not value.complete)
+				continue;
+			// A take is several files that belong together; "the latest one"
+			// is not a thing anybody means by it. Name them explicitly.
+			if (is_take_file(value.name))
 				continue;
 			if (not newest or std::tie(value.modified, value.name) > std::tie(newest->modified, newest->name))
 				newest = &value;
@@ -702,6 +797,21 @@ int main(int argc, char ** argv)
 	        ->excludes(pull_command->get_option("[RECORDING]"));
 	pull_command->add_option("--out,-o", pull_output, "Directory to write to (default: ~/Videos)");
 	pull_command->add_flag("--while-streaming", pull_while_streaming, "Transfer during an active session, throttled to leave airtime for video");
+
+	auto take_command = app.add_subcommand("take-device", "Record the headset's own sources: passthrough cameras and raw microphone");
+	take_command->require_subcommand(1);
+
+	device_take_options take;
+	auto take_start = take_command->add_subcommand("start", "Start a device-side take")
+	                          ->callback([&]() { device_take("start", take); });
+	take_start->add_flag("--cameras", take.cameras, "Record both passthrough cameras (needs the headset camera permission)");
+	take_start->add_flag("--mic", take.mic, "Record the raw microphone");
+	take_start->add_option("--camera-size", take.camera_size,
+	                       "Requested camera size as WxH, for example 1280x960. The headset picks the closest size the OS offers that does not exceed it (default: the headset's own conservative default)");
+	take_command->add_subcommand("stop", "Stop the device-side take and finalize its files")
+	        ->callback([]() { device_take("stop"); });
+	take_command->add_subcommand("status", "Show what the device-side take is recording, and what it could not")
+	        ->callback([]() { device_take("status"); });
 
 	std::string tab_name;
 	app.add_subcommand("tab", "Show or set current tab on headset")
