@@ -19,11 +19,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *       recorded beside it. A frame captured at a smaller size needs those
  *       numbers scaled, and the compositor can only do that if it knows both.</li>
  *   <li>{@code poseRotation} is Android's LENS_POSE_ROTATION quaternion in its
- *       own order, [x, y, z, w].</li>
+ *       own order, [x, y, z, w]. Note that Android's quaternion maps points
+ *       <em>into</em> the camera frame, so it is the inverse of a head→camera
+ *       pose; {@link HypxrOpenXrPose} is where that is undone.</li>
  *   <li>{@code poseReference} is LENS_POSE_REFERENCE verbatim. It names what
  *       the translation and rotation are relative to, and it is the one field
  *       that decides whether "head to camera" means what the compositor hopes
- *       it means. Recorded, not assumed.</li>
+ *       it means. Recorded, not assumed. On Horizon OS it reads
+ *       {@code GYROSCOPE}, which despite the name is the head / centre-eye
+ *       frame — see {@link HypxrOpenXrPose#referenceFrame(String)}.</li>
  * </ul>
  *
  * Any field the OS declines to report stays null and is written as JSON null,
@@ -117,6 +121,11 @@ final class HypxrCameraCalibration
 	 * The head-to-camera pose in OpenXR axes, which is what the offline
 	 * compositor works in. The conversion and the reasons it is not a no-op are
 	 * in {@link HypxrOpenXrPose}.
+	 *
+	 * {@code reference} is Android's constant verbatim; {@code reference_frame}
+	 * is what that constant actually names on this platform. They are separate
+	 * fields because the first is evidence and the second is a reading of it,
+	 * and a compositor should be able to see which is which.
 	 */
 	String renderExtrinsics()
 	{
@@ -124,16 +133,19 @@ final class HypxrCameraCalibration
 			",\"quat\":" + HypxrJson.floats(HypxrOpenXrPose.rotation(poseRotation)) +
 			",\"quat_order\":\"xyzw\"" +
 			",\"axes\":" + HypxrJson.string(HypxrOpenXrPose.AXES) +
-			",\"reference\":" + HypxrJson.string(poseReference) + "}";
+			",\"reference\":" + HypxrJson.string(poseReference) +
+			",\"reference_frame\":" + HypxrJson.string(HypxrOpenXrPose.referenceFrame(poseReference)) + "}";
 	}
 
 	/**
 	 * What Camera2 actually said, untouched.
 	 *
-	 * Recorded next to the converted pose because two links in that conversion
-	 * are documented rather than verified on a Quest. If the conversion turns
-	 * out to be wrong, a take with these numbers can be re-derived; a take
-	 * without them cannot.
+	 * This is the field that earned its keep. The conversion beside it shipped
+	 * with a missing conjugate, which mirrored every stored camera pitch about
+	 * the horizon; because these arrays were written verbatim, the takes made
+	 * with the broken conversion can be repaired from their own files instead
+	 * of being refilmed. Nothing may ever normalise, reorder or "fix" what is
+	 * rendered here.
 	 */
 	String renderAndroidExtrinsics()
 	{

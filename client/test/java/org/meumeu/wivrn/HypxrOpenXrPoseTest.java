@@ -8,16 +8,31 @@ import org.junit.Test;
 
 /**
  * The axis conversion, checked by what it does to vectors rather than by
- * restating its own algebra.
+ * restating its own algebra, and pinned to numbers a real Quest 3 produced.
  *
  * A pose handed to the compositor under an OpenXR name has to be in OpenXR
- * conventions. Getting this wrong by a half-turn produces a composite that is
- * plausible and inverted, which is the failure nobody catches until the footage
- * is being watched.
+ * conventions. Getting this wrong produces a composite that is plausible and
+ * inverted, which is the failure nobody catches until the footage is being
+ * watched — and it is exactly what happened: the first shipped conversion
+ * dropped the conjugate of Android's quaternion and stored every camera pitch
+ * mirrored about the horizon. {@link #theQuest3CamerasCantDownwardNotUpward()}
+ * is the test that would have caught it.
  */
 public class HypxrOpenXrPoseTest
 {
 	private static final float EPSILON = 1e-5f;
+
+	/**
+	 * Ground truth, from an attended take on a Quest 3 running Horizon OS.
+	 * LENS_POSE_ROTATION, (x, y, z, w), exactly as Camera2 reported it and
+	 * exactly as {@code extrinsics_android_raw} recorded it.
+	 */
+	private static final float[] QUEST3_RAW_L = {-0.995504439f, -0.00107147f, -0.00340148f, 0.0946476f};
+	private static final float[] QUEST3_RAW_R = {-0.99558902f, -0.00608580f, 0.00218954f, 0.09359822f};
+
+	/** What those must convert to: head→camera, OpenXR axes, (x, y, z, w). */
+	private static final float[] QUEST3_OPENXR_L = {-0.09464765f, -0.00340148f, 0.00107147f, 0.99550444f};
+	private static final float[] QUEST3_OPENXR_R = {-0.09359822f, 0.00218954f, 0.00608580f, 0.99558902f};
 
 	private static float[] quaternion(float angleDegrees, float ax, float ay, float az)
 	{
@@ -33,12 +48,103 @@ public class HypxrOpenXrPoseTest
 		assertEquals(what + " z", expected[2], actual[2], EPSILON);
 	}
 
+	private static void assertQuaternion(String what, float[] expected, float[] actual)
+	{
+		for (int i = 0; i < 4; i++)
+			assertEquals(what + " component " + i, expected[i], actual[i], EPSILON);
+	}
+
+	/** The elevation of a direction in OpenXR axes, in degrees: up is positive. */
+	private static double elevationDegrees(float[] direction)
+	{
+		double length = Math.sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+		return Math.toDegrees(Math.asin(direction[1] / length));
+	}
+
+	/** Where the camera's optical axis points, in the head frame. */
+	private static float[] opticalAxis(float[] androidRotation)
+	{
+		// An OpenXR camera looks down its own -Z; rotating that by the
+		// head→camera pose gives the direction in the head frame.
+		return HypxrOpenXrPose.rotate(HypxrOpenXrPose.rotation(androidRotation), new float[]{0, 0, -1});
+	}
+
+	@Test
+	public void theQuest3GroundTruthConverts()
+	{
+		assertQuaternion("left", QUEST3_OPENXR_L, HypxrOpenXrPose.rotation(QUEST3_RAW_L));
+		assertQuaternion("right", QUEST3_OPENXR_R, HypxrOpenXrPose.rotation(QUEST3_RAW_R));
+	}
+
+	/**
+	 * The finding this fix exists for.
+	 *
+	 * A Quest 3's passthrough cameras are canted downward — they are placed
+	 * high on the visor and aimed at where the hands are. Any conversion that
+	 * reports them looking up is wrong, however plausible the magnitude.
+	 */
+	@Test
+	public void theQuest3CamerasCantDownwardNotUpward()
+	{
+		double left = elevationDegrees(opticalAxis(QUEST3_RAW_L));
+		double right = elevationDegrees(opticalAxis(QUEST3_RAW_R));
+
+		assertTrue("left camera looks down, got " + left + " degrees", left < 0);
+		assertTrue("right camera looks down, got " + right + " degrees", right < 0);
+		assertEquals("left camera pitch", -10.86, left, 0.05);
+		assertEquals("right camera pitch", -10.74, right, 0.05);
+	}
+
+	/**
+	 * The specific defect, named so it cannot come back quietly.
+	 *
+	 * Composing the half-turn onto the raw quaternion without conjugating it
+	 * first is the old code, character for character. It differs from the fix
+	 * only in the sign of the pitch, which is why it survived a review.
+	 */
+	@Test
+	public void skippingTheConjugateWouldMirrorThePitch()
+	{
+		float[] unconjugated = HypxrOpenXrPose.multiply(QUEST3_RAW_L, new float[]{1, 0, 0, 0});
+		float[] wrongAxis = HypxrOpenXrPose.rotate(unconjugated, new float[]{0, 0, -1});
+		float[] rightAxis = opticalAxis(QUEST3_RAW_L);
+
+		assertTrue("the old math points up", elevationDegrees(wrongAxis) > 0);
+		assertTrue("the fix points down", elevationDegrees(rightAxis) < 0);
+		// Mirrored, not merely different: same magnitude, opposite sign.
+		assertEquals(-elevationDegrees(wrongAxis), elevationDegrees(rightAxis), 1e-3);
+	}
+
+	/**
+	 * The conversion only permutes and negates: no component is computed from
+	 * two others, so a converted take carries the camera's own bits and not a
+	 * rounded copy of them.
+	 */
+	@Test
+	public void theConversionIsExactOnTheCamerasOwnBits()
+	{
+		for (float[] raw: new float[][]{QUEST3_RAW_L, QUEST3_RAW_R})
+		{
+			float[] converted = HypxrOpenXrPose.rotation(raw);
+			for (int i = 0; i < 4; i++)
+			{
+				boolean found = false;
+				for (int j = 0; j < 4; j++)
+					found |= converted[i] == raw[j] || converted[i] == -raw[j];
+				assertTrue("component " + i + " is exactly +/- an input component", found);
+			}
+		}
+	}
+
 	@Test
 	public void aCameraLookingAlongAndroidsForwardLooksAlongOpenXrsForward()
 	{
 		// Android's camera-aligned frame looks down +Z; OpenXR's looks down -Z.
-		// With no rotation between the sensor and the camera, the converted pose
-		// must turn OpenXR's forward into the direction the camera really faces.
+		// With no rotation between the reference frame and the camera, the
+		// converted pose must turn OpenXR's forward into the direction the
+		// camera really faces. (The conjugate of the identity is the identity,
+		// so this case cannot distinguish the two conversions — the ground-truth
+		// tests above are what do that.)
 		float[] identity = new float[]{0, 0, 0, 1};
 		float[] converted = HypxrOpenXrPose.rotation(identity);
 
@@ -61,6 +167,8 @@ public class HypxrOpenXrPoseTest
 			quaternion(-30, 0, 1, 0),
 			quaternion(180, 0, 0, 1),
 			quaternion(37, 0.5773503f, 0.5773503f, 0.5773503f),
+			QUEST3_RAW_L,
+			QUEST3_RAW_R,
 		};
 		for (float[] original: cases)
 		{
@@ -86,26 +194,48 @@ public class HypxrOpenXrPoseTest
 	}
 
 	@Test
-	public void aYawOfTheSensorIsAYawOfTheCamera()
+	public void aYawOfTheSensorIsAYawOfTheCameraTheOtherWay()
 	{
-		// A camera yawed 30 degrees about the shared up axis must still be yawed
-		// 30 degrees after conversion: the half-turn is about X and commutes
-		// with nothing, so this is a real check and not a tautology.
+		// Android's quaternion maps points head->camera, so a camera whose
+		// LENS_POSE_ROTATION is a +30 degree yaw about the shared up axis is
+		// itself yawed -30 degrees in the head frame. This is the sense the
+		// missing conjugate had backwards, checked here on a rotation big
+		// enough to see.
 		float[] converted = HypxrOpenXrPose.rotation(quaternion(30, 0, 1, 0));
 		float[] forward = HypxrOpenXrPose.rotate(converted, new float[]{0, 0, -1});
-		// Android forward (0,0,1) yawed +30 about Y is (sin30, 0, cos30)
-		assertVector("yawed forward", new float[]{0.5f, 0, 0.8660254f}, forward);
+		assertVector("yawed forward", new float[]{-0.5f, 0, 0.8660254f}, forward);
 	}
 
 	@Test
 	public void theTranslationIsNotTouched()
 	{
-		// The Android sensor frame already uses OpenXR's axis directions. This
-		// is the claim; here is where it can be contradicted.
+		// The Android reference frame already uses OpenXR's axis directions:
+		// no z-flip. This is the claim; here is where it can be contradicted.
 		float[] android = new float[]{-0.032f, 0.011f, -0.021f};
 		float[] converted = HypxrOpenXrPose.translation(android);
 		assertVector("lens position", android, converted);
 		assertTrue("a copy, not the same array", android != converted);
+	}
+
+	/**
+	 * The stored quaternion is the short-arc representation every time.
+	 *
+	 * q and -q are the same rotation, so this is presentation and not geometry
+	 * — but a take whose sign depends on which side of the algebra a term
+	 * landed on is a take nobody can diff against another.
+	 */
+	@Test
+	public void theStoredQuaternionIsCanonical()
+	{
+		float[][] cases = {
+			QUEST3_RAW_L,
+			QUEST3_RAW_R,
+			quaternion(200, 1, 0, 0),
+			quaternion(-200, 0, 0, 1),
+			quaternion(359, 0, 1, 0),
+		};
+		for (float[] raw: cases)
+			assertTrue("w >= 0", HypxrOpenXrPose.rotation(raw)[3] >= 0);
 	}
 
 	@Test
@@ -115,6 +245,25 @@ public class HypxrOpenXrPoseTest
 		assertNull(HypxrOpenXrPose.rotation(null));
 		assertNull(HypxrOpenXrPose.translation(new float[]{1, 2}));
 		assertNull(HypxrOpenXrPose.rotation(new float[]{1, 2, 3}));
+	}
+
+	/**
+	 * GYROSCOPE is not a gyroscope.
+	 *
+	 * Horizon OS reports LENS_POSE_REFERENCE as GYROSCOPE for the passthrough
+	 * cameras, and Meta's own shipping code composes those poses straight onto
+	 * the head node — their native docs say "relative to the center of the
+	 * HMD". So the origin is the head, which is OpenXR's VIEW origin, and no
+	 * IMU-to-head offset belongs anywhere in the pipeline.
+	 */
+	@Test
+	public void gyroscopeMeansTheHeadFrameOnHorizonOs()
+	{
+		assertEquals("head", HypxrOpenXrPose.referenceFrame("GYROSCOPE"));
+		// Origins this take has never seen are not guessed at.
+		assertNull(HypxrOpenXrPose.referenceFrame("PRIMARY_CAMERA"));
+		assertNull(HypxrOpenXrPose.referenceFrame("UNDEFINED"));
+		assertNull(HypxrOpenXrPose.referenceFrame(null));
 	}
 
 	@Test
@@ -129,12 +278,37 @@ public class HypxrOpenXrPoseTest
 		assertTrue(openxr, openxr.contains("\"axes\":\"openxr\""));
 		assertTrue(openxr, openxr.contains("\"quat\":[1,0,0,0]"));
 		assertTrue(openxr, openxr.contains("\"pos\":[-0.032"));
+		// What Android said, and what it means here, as two separate fields.
+		assertTrue(openxr, openxr.contains("\"reference\":\"GYROSCOPE\""));
+		assertTrue(openxr, openxr.contains("\"reference_frame\":\"head\""));
 
-		// And the untouched Android values survive beside it, so a conversion
-		// that turns out to be wrong does not take the take with it.
+		// And the untouched Android values survive beside it: they are what let
+		// the takes filmed with the mirrored conversion be repaired.
 		String raw = calibration.renderAndroidExtrinsics();
 		assertTrue(raw, raw.contains("\"axes\":\"android_sensor\""));
 		assertTrue(raw, raw.contains("\"lens_pose_rotation\":[0,0,0,1]"));
 		assertTrue(raw, raw.contains("\"lens_pose_reference\":\"GYROSCOPE\""));
+	}
+
+	/**
+	 * The raw arrays are written exactly as Camera2 handed them over, including
+	 * the sign convention the converted pose does not use. A take that quietly
+	 * "helped" here would destroy the only repair path old bundles have.
+	 */
+	@Test
+	public void theRawArraysAreNotConverted()
+	{
+		HypxrCameraCalibration calibration = new HypxrCameraCalibration("L", "50");
+		calibration.poseTranslation = new float[]{-0.0405f, 0.0324f, -0.0173f};
+		calibration.poseRotation = QUEST3_RAW_L;
+		calibration.poseReference = "GYROSCOPE";
+
+		String raw = calibration.renderAndroidExtrinsics();
+		assertTrue(raw, raw.contains("\"lens_pose_rotation\":[-0.995504439,-0.00107146997,-0.00340147992,0.0946476012]"));
+		assertTrue(raw, raw.contains("\"lens_pose_translation\":[-0.0405"));
+		// The converted pose is a different number in the same file, not a
+		// rewrite of this one: same components, reordered and re-signed.
+		String openxr = calibration.renderExtrinsics();
+		assertTrue(openxr, openxr.contains("\"quat\":[-0.0946476012,-0.00340147992,0.00107146997,0.995504439]"));
 	}
 }
