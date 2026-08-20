@@ -23,16 +23,20 @@ public class HypxrOpenXrPoseTest
 	private static final float EPSILON = 1e-5f;
 
 	/**
-	 * Ground truth, from an attended take on a Quest 3 running Horizon OS.
-	 * LENS_POSE_ROTATION, (x, y, z, w), exactly as Camera2 reported it and
-	 * exactly as {@code extrinsics_android_raw} recorded it.
+	 * Ground truth, copied out of the {@code extrinsics_android_raw} of a real
+	 * take: hypxrtake-20260818-073840-643, a Quest 3 on Horizon OS.
+	 * LENS_POSE_ROTATION as (x, y, z, w), exactly as Camera2 reported it.
 	 */
-	private static final float[] QUEST3_RAW_L = {-0.995504439f, -0.00107147f, -0.00340148f, 0.0946476f};
-	private static final float[] QUEST3_RAW_R = {-0.99558902f, -0.00608580f, 0.00218954f, 0.09359822f};
+	private static final float[] QUEST3_RAW_L = {-0.995504439f, -0.00107146974f, -0.00340147945f, 0.094647646f};
+	private static final float[] QUEST3_RAW_R = {-0.995589018f, -0.0060858014f, 0.00218954217f, 0.0935982168f};
 
-	/** What those must convert to: head→camera, OpenXR axes, (x, y, z, w). */
-	private static final float[] QUEST3_OPENXR_L = {-0.09464765f, -0.00340148f, 0.00107147f, 0.99550444f};
-	private static final float[] QUEST3_OPENXR_R = {-0.09359822f, 0.00218954f, 0.00608580f, 0.99558902f};
+	/** LENS_POSE_TRANSLATION from the same take, in metres. */
+	private static final float[] QUEST3_POS_L = {-0.0318111666f, -0.0168018863f, -0.0627938658f};
+	private static final float[] QUEST3_POS_R = {0.0320443921f, -0.0170410294f, -0.0627779067f};
+
+	/** What those rotations must convert to: head→camera, OpenXR axes, (x, y, z, w). */
+	private static final float[] QUEST3_OPENXR_L = {-0.094647646f, -0.00340147945f, 0.00107146974f, 0.995504439f};
+	private static final float[] QUEST3_OPENXR_R = {-0.0935982168f, 0.00218954217f, 0.0060858014f, 0.995589018f};
 
 	private static float[] quaternion(float angleDegrees, float ax, float ay, float az)
 	{
@@ -218,6 +222,28 @@ public class HypxrOpenXrPoseTest
 	}
 
 	/**
+	 * Why there is no z-flip, argued from where the lenses physically are.
+	 *
+	 * The take's own numbers put each lens about 3.2 cm out to its own side,
+	 * 1.7 cm below the head origin and 6.3 cm along −Z. In OpenXR axes −Z is
+	 * forward, so that is the front of the visor, which is where the cameras
+	 * are. A z-flip would put them 6.3 cm behind the wearer's eyes.
+	 */
+	@Test
+	public void theLensesSitOnTheFrontOfTheVisor()
+	{
+		float[] left = HypxrOpenXrPose.translation(QUEST3_POS_L);
+		float[] right = HypxrOpenXrPose.translation(QUEST3_POS_R);
+
+		assertTrue("left lens is left of centre", left[0] < 0);
+		assertTrue("right lens is right of centre", right[0] > 0);
+		assertEquals("the two are symmetric about the head", -left[0], right[0], 0.002f);
+		assertTrue("left lens is in front of the head origin", left[2] < 0);
+		assertTrue("right lens is in front of the head origin", right[2] < 0);
+		assertEquals("about 6.3 cm forward", -0.063f, left[2], 0.005f);
+	}
+
+	/**
 	 * The stored quaternion is the short-arc representation every time.
 	 *
 	 * q and -q are the same rotation, so this is presentation and not geometry
@@ -299,16 +325,20 @@ public class HypxrOpenXrPoseTest
 	public void theRawArraysAreNotConverted()
 	{
 		HypxrCameraCalibration calibration = new HypxrCameraCalibration("L", "50");
-		calibration.poseTranslation = new float[]{-0.0405f, 0.0324f, -0.0173f};
+		calibration.poseTranslation = QUEST3_POS_L;
 		calibration.poseRotation = QUEST3_RAW_L;
 		calibration.poseReference = "GYROSCOPE";
 
+		// Byte for byte what take hypxrtake-20260818-073840-643 recorded. The
+		// fix must not have moved a digit of it.
 		String raw = calibration.renderAndroidExtrinsics();
-		assertTrue(raw, raw.contains("\"lens_pose_rotation\":[-0.995504439,-0.00107146997,-0.00340147992,0.0946476012]"));
-		assertTrue(raw, raw.contains("\"lens_pose_translation\":[-0.0405"));
-		// The converted pose is a different number in the same file, not a
-		// rewrite of this one: same components, reordered and re-signed.
+		assertTrue(raw, raw.contains("\"lens_pose_translation\":[-0.0318111666,-0.0168018863,-0.0627938658]"));
+		assertTrue(raw, raw.contains("\"lens_pose_rotation\":[-0.995504439,-0.00107146974,-0.00340147945,0.094647646]"));
+
+		// And the converted pose beside it is that same take's stored quat with
+		// the pitch put the right way up: only the x component's sign moved.
 		String openxr = calibration.renderExtrinsics();
-		assertTrue(openxr, openxr.contains("\"quat\":[-0.0946476012,-0.00340147992,0.00107146997,0.995504439]"));
+		assertTrue(openxr, openxr.contains("\"pos\":[-0.0318111666,-0.0168018863,-0.0627938658]"));
+		assertTrue(openxr, openxr.contains("\"quat\":[-0.094647646,-0.00340147945,0.00107146974,0.995504439]"));
 	}
 }
