@@ -556,7 +556,7 @@ The camera record's first line is the header:
                     "requested_size":[…],"effective_size":[…],"notes":[…]},"R":{…}},
  "extrinsics_head_to_camera":{"L":{"pos":[x,y,z],"quat":[x,y,z,w],
                                    "quat_order":"xyzw","axes":"openxr",
-                                   "reference":"…"},"R":{…}},
+                                   "reference":"…","reference_frame":"head|null"},"R":{…}},
  "axes":"openxr",
  "extrinsics_android_raw":{"L":{"lens_pose_translation":[…],"lens_pose_rotation":[…],
                                 "axes":"android_sensor","lens_pose_reference":"…"},"R":{…}},
@@ -626,27 +626,63 @@ by a half-turn and looks nearly right, which is the worst kind of wrong.
 
 What Android gives, and what the take does with it:
 
-- `LENS_POSE_TRANSLATION` is the lens optical centre in metres in the Android
-  *sensor* frame, which is right-handed with +X right, +Y up, +Z toward the
-  viewer — the same axis directions OpenXR uses. It passes through unchanged.
-- `LENS_POSE_ROTATION` relates that frame to a camera-aligned frame whose +Z
-  runs along the optical axis. AOSP's own use of it (`p' = R(q)ᵀ · (p − t)`)
-  makes `R(q)` the camera's orientation in the sensor frame. OpenXR's camera
-  looks down −Z, so the conversion is a half-turn about X applied on the camera
-  side, `R(q) · Rx(180°)`, which in quaternions is `(x,y,z,w) → (w,z,−y,−x)`.
+- `LENS_POSE_TRANSLATION` is the lens optical centre in metres in the frame
+  `LENS_POSE_REFERENCE` names, which is right-handed with +X right, +Y up, +Z
+  toward the viewer — the same axis directions OpenXR uses. It passes through
+  unchanged: no z-flip, no reordering.
+- `LENS_POSE_ROTATION` is defined by AOSP as the rotation that maps a point
+  **from** the reference frame **into** the camera-aligned frame, `p' = R(q)·p`,
+  where that frame's +Z runs along the optical axis and its +Y runs down the
+  image. A head→camera *pose* is the opposite direction — the camera's
+  orientation written in the head frame — so it is `R(q)ᵀ`, the quaternion
+  conjugate. Then OpenXR's camera looks down −Z with +Y up, a half-turn about
+  the shared X axis from Android's. Both steps together:
 
-Two links in that chain are documented rather than verified on a Quest: whether
-Horizon OS really reports its lens poses in the Android sensor frame (its
-`LENS_POSE_REFERENCE` is published nowhere), and whether Meta's "relative to the
-centre of the HMD" is the origin OpenXR's VIEW space uses. So every take also
-records the untouched Camera2 arrays under `extrinsics_android_raw`, tagged
-`"axes":"android_sensor"`. A conversion that turns out to be wrong can then be
-re-derived against old takes instead of invalidating them.
+  ```
+  q_head_to_camera = conjugate(q_android) ⊗ Rx(180°)
+  ```
+
+  with `Rx(180°)` the quaternion `(x,y,z,w) = (1,0,0,0)`. The result is
+  canonicalised to `w ≥ 0` (q and −q are the same rotation) so that two takes
+  of the same headset carry the same bytes.
+
+#### `LENS_POSE_REFERENCE` is `GYROSCOPE`, and that means the head
+
+The first attended take measured `GYROSCOPE`, and the constant's name is
+misleading: **no IMU frame is involved on Horizon OS.** Meta's own shipping
+sample — MRUK's `PassthroughCameraAccess` — composes exactly these numbers onto
+the head node, and Meta's native documentation describes the pose as "relative
+to the center of the HMD". So the origin is the head / centre-eye frame, which
+is the origin OpenXR's `VIEW` space uses, and **no IMU-to-head offset belongs
+anywhere in the pipeline.** The header says so directly: `reference` carries
+Android's constant verbatim and `reference_frame` carries the reading of it
+(`"head"` for `GYROSCOPE`, `null` for anything this take has never seen), so a
+compositor can act on the second without having to know this story.
+
+#### The conjugate was missing, and what that cost
+
+The conversion shipped as `R(q) · Rx(180°)` — `(x,y,z,w) → (w,z,−y,−x)` — with
+no conjugate. That is the inverse rotation composed with the right half-turn,
+and it **mirrors the camera's pitch about the horizon**: a Quest 3's passthrough
+cameras cant *downward* by about 10.9°, and the broken conversion stored them
+canting upward by the same amount. A plausible magnitude with the wrong sign is
+precisely the class of error that survives review and dies in front of an
+audience.
+
+Every take also records the untouched Camera2 arrays under
+`extrinsics_android_raw`, tagged `"axes":"android_sensor"`, and that field is
+what paid for itself here: the takes filmed with the mirrored conversion can be
+repaired from their own files instead of being refilmed. Nothing may ever
+normalise or "fix" those arrays.
 
 The conversion is a pure class with tests that check what it does to vectors —
-an unrotated camera ends up facing where OpenXR's forward points, a yaw stays a
-yaw, the quaternion stays unit-norm, and a known rotation round-trips — rather
-than tests that restate its own algebra.
+an unrotated camera ends up facing where OpenXR's forward points, a yaw of the
+reference frame is the opposite yaw of the camera, the quaternion stays
+unit-norm and canonical, and a known rotation round-trips. It is also pinned to
+the real `LENS_POSE_ROTATION` values from the attended take, with an explicit
+test that both cameras come out pointing **down**, and another that names the
+missing-conjugate form and shows it pointing up. Those are the tests that would
+have caught it.
 
 ### The clock question, and how it is answered
 
@@ -840,7 +876,7 @@ needs v74 (v76 for the raw Camera2 path this take uses) and passthrough enabled.
 | 7 | Cadence | count lines per camera and divide by the take's length | close to the requested 30 fps | Well below it: the camera did not sustain the rate under encode load. Note the number; it is the budget answer. |
 | 8 | Intrinsics present | `jq '.intrinsics.L \| {fx,fy,cx,cy,distortion,pre_correction_active_array}' <first line>` | `fx`/`fy`/`cx`/`cy` non-null, array rectangle present | `null` intrinsics mean the offline compositor cannot project this take; record it, it is a documented unknown. |
 | 9 | Extrinsics and reference | `jq '.extrinsics_head_to_camera, .timestamp_source, .t_device_ns_domain'` | `pos`/`quat` non-null, and **write down `reference` and `timestamp_source`** | These two values are the entire clock/pose contract and nobody has published them for a Quest. This row is the point of the run. |
-| 9a | Extrinsics sanity | with the headset still, point a camera at a target whose position in the room is known; project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | the projection lands on the target | This is the only check that can catch a wrong axis convention, and the conversion from Android's frame to OpenXR's rests on two undocumented links. A half-turn error looks plausible until composited. If it fails, `extrinsics_android_raw` has the untouched numbers to re-derive from. |
+| 9a | Extrinsics sanity | with the headset still, point a camera at a target whose position in the room is known; project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | the projection lands on the target | This is the only check that can catch a wrong axis convention. It has already caught one: the conversion shipped without conjugating Android's quaternion, which mirrored both cameras' pitch. Both should now cant *down* about 10.9°; a stored *up* pitch means the fix is not in this build. If it fails, `extrinsics_android_raw` has the untouched numbers to re-derive from. |
 | 9b | Readout time | `jq '.intrinsics.L.rolling_shutter_skew_ns'` | a positive number, or `-1` with a note | Not used by v1. Unrecoverable afterwards, which is why it is recorded now. |
 | 10 | Clock sanity | compare `clock_anchor.boottime_ns - clock_anchor.monotonic_ns` against the headset's uptime-minus-awake | a plausible suspend gap | A gap of zero on a headset that has slept means one of the readings is not the clock it claims to be. |
 | 11 | PTS offset measured | `jq '.video_pts_offset_ns, .video_pts_equals_t_device_ns' <first line>` | an offset of 0 for a `CLOCK_MONOTONIC` camera, and a large constant one for a `REALTIME` camera | This is the number that says whether Android rebased the encoder's timebase, which nobody has published for a Quest. Either answer is fine — the join is ordinal — but write it down. |
@@ -1165,7 +1201,7 @@ is unambiguous.
 |---|---|
 | Are intrinsics populated at all? | **Yes.** fx ≈ 867.3, principal point ≈ (641, 638) |
 | Which array are they in? | `SENSOR_INFO_ACTIVE_ARRAY_SIZE` 1280×1280 |
-| `LENS_POSE_REFERENCE`? | **`GYROSCOPE`** — so the origin is the IMU, *not* the OpenXR VIEW origin |
+| `LENS_POSE_REFERENCE`? | **`GYROSCOPE`** — which on Horizon OS means the **head / centre-eye** frame, the same origin OpenXR's VIEW space uses. (This row first read "so the origin is the IMU"; that was a reading of the AOSP constant's name, and it is wrong. Meta's own MRUK sample composes these poses straight onto the head node and their native docs say "relative to the center of the HMD". No IMU offset is needed. See *The axes question* above.) |
 | `SENSOR_INFO_TIMESTAMP_SOURCE`? | **`UNKNOWN`** — so sensor stamps are `CLOCK_MONOTONIC`, and the take's `t_xr_ns` mapping goes through the monotonic reading |
 | Frame-rate ranges? | `[1, 30]` present |
 | Is `LENS_DISTORTION` published? | **No** — null |
@@ -1338,7 +1374,7 @@ bisection.
 | 6 | Play `cameras/…-camL.mp4` | passthrough video | An empty `.partial` with non-zero `captured` means the encoder, not the camera. |
 | 7 | `jq -c 'select(.cam=="L" and (.dropped\|not))' …-cameras.jsonl \| wc -l` vs `ffprobe -count_frames` on camL.mp4 | equal | The ordinal rule the compositor rests on. |
 | 8 | **Judder.** The wearer says, during row 1, whether the world judders and whether HypXRland monitors keep updating | no judder | Two camera encodes now share a process with the render loop. This decides whether the fix is usable, not just correct. Retry at `--camera-size 640x480` before concluding it is not. |
-| 9 | Extrinsics sanity: point a camera at a target whose position is known, project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | lands on the target | `LENS_POSE_REFERENCE` is `GYROSCOPE`, so the origin is the IMU and an offset to the OpenXR VIEW origin may be needed. No distortion model — the frames are rectified. |
+| 9 | Extrinsics sanity: point a camera at a target whose position is known, project it through `intrinsics` + `extrinsics_head_to_camera` and the head pose at that frame's `t_xr_ns` | lands on the target | `LENS_POSE_REFERENCE` is `GYROSCOPE`, which on Horizon OS is the head frame — the OpenXR VIEW origin — so **no** IMU offset is wanted; `reference_frame` in the header says `"head"` when that reading applies. The conversion's missing conjugate is fixed, so both cameras should now come out canting *down* about 10.9°: check the sign before anything else, because that is what was wrong. No distortion model — the frames are rectified. |
 | 10 | `jq '.video_pts_offset_ns'` | 0, since the timestamp source is `UNKNOWN`/monotonic | A large constant would mean Android rebased anyway. |
 | 11 | Doff mid-take, don again, stop | survives, or the trace says what happened | The foreground service exists for this. |
 | 12 | Thermals: two consecutive 5-minute takes, judder question on the second | no thermal notice, judder unchanged | Still the row that decides filming tier vs clip tier. |
