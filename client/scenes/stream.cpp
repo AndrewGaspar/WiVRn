@@ -30,6 +30,10 @@
 #include "stream.h"
 
 #include "application.h"
+#ifdef __ANDROID__
+#include "android/hypxr_recorder_control.h"
+#include "hypxr_take_mic.h"
+#endif
 #include "audio/audio.h"
 #include "boost/pfr/core.hpp"
 #include "decoder/shard_accumulator.h"
@@ -247,6 +251,19 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 
 		info.hand_tracking = config.check_feature(feature::hand_tracking);
 		info.eye_gaze = config.check_feature(feature::eye_gaze);
+
+#ifdef __ANDROID__
+		application::instance().setup_jni();
+		info.recorder_control = hypxr_recorder_control::supported();
+
+		// Resolved once, on a thread that has a JNI environment: the transfer
+		// worker only ever sees a path.
+		self->recorder_transfer.emplace(
+		        info.recorder_control ? hypxr_recorder_control::output_directory() : std::string(),
+		        [self = self.get()](from_headset::packets && packet) {
+			        std::visit([self](auto && p) { self->network_session->send_control(std::move(p)); }, std::move(packet));
+		        });
+#endif
 
 		if (self->instance.has_extension(XR_EXT_USER_PRESENCE_EXTENSION_NAME))
 		{
@@ -540,6 +557,19 @@ void scenes::stream::on_unfocused()
 scenes::stream::~stream()
 {
 	exit();
+
+	// Before the threads, and well before network_session: the transfer worker
+	// sends on the control socket.
+	if (recorder_transfer)
+		recorder_transfer->shutdown();
+
+#ifdef __ANDROID__
+	// A take that outlives its session would never see another sample, so its
+	// WAV would stay a ".partial" nobody could pull. Finish it here instead;
+	// the camera half is a foreground service and stops on its own terms.
+	if (hypxr_take_mic::active())
+		hypxr_take_mic::stop();
+#endif
 
 	if (tracking_thread && tracking_thread->joinable())
 		tracking_thread->join();

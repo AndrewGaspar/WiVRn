@@ -22,6 +22,7 @@
 #include "app_launcher.h"
 #include "audio/audio.h"
 #include "decoder/shard_accumulator.h"
+#include "hypxr_recorder_transfer.h"
 #include "render/imgui_impl.h"
 #include "scene.h"
 #include "scenes/input_profile.h"
@@ -186,6 +187,9 @@ private:
 	XrTime running_application_req = 0;
 	thread_safe<to_headset::running_applications> running_applications;
 
+	// Serves recorder listings and file pulls off the network thread
+	std::optional<hypxr_recorder_transfer> recorder_transfer;
+
 	stream(std::string server_name, scene & parent_scene);
 
 	bool forward_hid_input(from_headset::hid::input_t);
@@ -228,6 +232,10 @@ public:
 	void operator()(to_headset::application_list &&);
 	void operator()(to_headset::application_icon &&);
 	void operator()(to_headset::running_applications &&);
+	void operator()(to_headset::recorder_control &&);
+	void operator()(to_headset::recorder_list &&);
+	void operator()(to_headset::recorder_pull &&);
+	void operator()(to_headset::recorder_pull_cancel &&);
 	void operator()(audio_data &&);
 
 	void push_blit_handle(wivrn::shard_accumulator * decoder, std::shared_ptr<wivrn::shard_accumulator::blit_handle> handle);

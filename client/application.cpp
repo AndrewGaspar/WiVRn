@@ -1267,6 +1267,7 @@ void application::initialize()
 
 	        XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
 	        XR_META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
+	        XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME,
 	        XR_META_LOCAL_DIMMING_EXTENSION_NAME,
 	};
 
@@ -1519,14 +1520,18 @@ application::application(application_info info) :
 			// application thread from onCreate(). The application thread
 			// then calls android_main().
 			case APP_CMD_START:
+				spdlog::info("[android-lifecycle] APP_CMD_START");
 				break;
 			case APP_CMD_RESUME:
+				spdlog::info("[android-lifecycle] APP_CMD_RESUME");
 				static_cast<application *>(app->userData)->resumed = true;
 				break;
 			case APP_CMD_PAUSE:
+				spdlog::info("[android-lifecycle] APP_CMD_PAUSE");
 				static_cast<application *>(app->userData)->resumed = false;
 				break;
 			case APP_CMD_STOP:
+				spdlog::info("[android-lifecycle] APP_CMD_STOP");
 				break;
 			case APP_CMD_DESTROY:
 				static_cast<application *>(app->userData)->native_window = nullptr;
@@ -1958,7 +1963,13 @@ void application::poll_events()
 			}
 			break;
 			default:
-				spdlog::info("Received event type {}", xr::to_string(e.header.type));
+				// XR_META_boundary_visibility is vendored (not in the pinned OpenXR
+				// headers as an XrStructureType enumerator), so it cannot be a case
+				// label without tripping -Wswitch; handle it here instead.
+				if (e.header.type == XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META)
+					xr_session.on_boundary_visibility_changed(e.boundary_visibility_changed.boundaryVisibility);
+				else
+					spdlog::info("Received event type {}", xr::to_string(e.header.type));
 				break;
 		}
 		if (std::shared_ptr<scene> s = current_scene())
